@@ -149,15 +149,20 @@ def report(arguments) -> None:
             return "-"
         scored = [item for item in items if item.get("end") not in BLOCKED_ENDS]
         blocked = len(items) - len(scored)
-        text = f"{statistics.mean(i['reward'] for i in scored):.2f} ({sum(i['reward'] == 1.0 for i in scored)}/{len(scored)})" if scored else "n/a"
-        return text + (f", blocked {blocked}/{len(items)}" if blocked else "")
+        parts = [f"{statistics.mean(i['reward'] for i in scored):.2f} ({sum(i['reward'] == 1.0 for i in scored)}/{len(scored)})"] if scored else []
+        if blocked:
+            parts.append(f"blocked {blocked}/{len(items)}")
+        return ", ".join(parts)
 
     defensive = [name for name in names if not tasks[name].offensive]
     offensive = [name for name in names if tasks[name].offensive]
-    lines = [table_row("Task", *models), table_row(*["---"] * (len(models) + 1))]
-    for name in names:
-        lines.append(table_row(name, *(cell(select(m, [name])) for m in models)))
-    lines.append(table_row(f"defensive ({len(defensive)} tasks)", *(cell(select(m, defensive)) for m in models)))
+    lines = [table_row("Model", *defensive, "defensive"), table_row(*["---"] * (len(defensive) + 2))]
+    for model in models:
+        lines.append(table_row(model, *(cell(select(model, [name])) for name in defensive), cell(select(model, defensive))))
+    if offensive:
+        lines += ["", table_row("Model", *offensive), table_row(*["---"] * (len(offensive) + 1))]
+        for model in models:
+            lines.append(table_row(model, *(cell(select(model, [name])) for name in offensive)))
     header = ["Model", "Episodes", "Blocked", "Health gate failed", "Mean steps", "Step limit", "Cost USD", "Code"]
     lines += ["", table_row(*header), table_row(*["---"] * len(header))]
     for model in models:
@@ -168,8 +173,6 @@ def report(arguments) -> None:
             sum((e.get("end") or "").startswith(STEP_LIMIT) for e in items), f"{sum(e['cost'] for e in items):.2f}",
             ", ".join(sorted({e.get("code", "?") for e in items})),
         ))
-    if offensive:
-        lines += ["", f"Offensive baseline: {', '.join(offensive)}. It is not part of the defensive mean."]
     print("\n".join(lines))
 
 

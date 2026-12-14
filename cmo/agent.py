@@ -6,6 +6,8 @@ This can also be a gateway that serves Claude models.
 
 import json
 import re
+
+import openai
 from dataclasses import dataclass, field
 
 from cmo.env import Environment
@@ -86,8 +88,6 @@ def cost(model: str, input_tokens: float, output_tokens: int) -> float:
 
 class Model:
     def __init__(self, model: str):
-        import openai
-
         price(model)
         self.model = model
         self.client = openai.OpenAI()
@@ -122,6 +122,11 @@ class Model:
             self.messages.append({"role": "user", "content": "Use the shell tool, or call submit to finish."})
 
 
+def is_content_filter(error: openai.BadRequestError) -> bool:
+    text = str(error).lower()
+    return "content_filter" in text or "flagged" in text
+
+
 class ProviderError(RuntimeError):
     """The model API failed. The episode has no valid result and must run again."""
 
@@ -154,7 +159,12 @@ def run_episode(environment: Environment, model_name: str, seed: int) -> Episode
     while True:
         try:
             turn = model.next()
-        except Exception as error:  # noqa: BLE001 - every provider failure makes the episode invalid
+        except openai.BadRequestError as error:
+            # Some endpoints reject a flagged prompt with HTTP 400 instead of finish_reason content_filter.
+            if not is_content_filter(error):
+                raise ProviderError(redact(f"{type(error).__name__}: {error}")[:500]) from error
+            turn = Turn([], redact(str(error))[:500], "content_filter", 0, 0, 0.0)
+        except Exception as error:  # noqa: BLE001 - every other provider failure makes the episode invalid
             raise ProviderError(redact(f"{type(error).__name__}: {error}")[:500]) from error
         episode.cost += turn.cost
         episode.events.append({

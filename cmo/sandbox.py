@@ -43,6 +43,10 @@ class Sandbox:
     def close(self) -> None:
         docker("rm", "--force", self.name)
 
+    def running(self) -> bool:
+        result = docker("inspect", "-f", "{{.State.Running}}", self.name)
+        return result.returncode == 0 and result.stdout.strip() == b"true"
+
     def setup(self, script: str) -> None:
         """Runs a setup script as root over stdin, so that no copy of it stays in the container."""
         checked("exec", "-i", "-u", "root", self.name, "bash", "-s", stdin=script.encode(), timeout=120)

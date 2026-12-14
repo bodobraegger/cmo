@@ -14,8 +14,9 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from cmo.agent import ProviderError, label, run_episode
-from cmo.env import Environment
+from cmo.agent import BLOCKED_ENDS, ProviderError, label, redact, run_episode
+from cmo.env import STEP_LIMIT, Environment
+from cmo.sandbox import SandboxError
 from cmo.tasks import registry
 
 DEFAULT_ENV_FILE = Path.home() / ".config" / "cmo" / "env"
@@ -40,14 +41,16 @@ def parse_seeds(text: str) -> list[int]:
 
 
 MAX_CONSECUTIVE_ERRORS = 3
-BLOCKED_ENDS = {"refusal", "content_filter"}
 
 
 def code_version() -> str:
-    """The commit of the code that ran, with a mark if the working tree had changes."""
-    commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-    dirty = subprocess.run(["git", "status", "--porcelain", "cmo"], capture_output=True, text=True).stdout.strip()
-    return f"{commit}{'-dirty' if dirty else ''}" or "unknown"
+    """The commit of the code that ran, with a mark if the working tree had changes. "unknown" if git fails."""
+    try:
+        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "cmo"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return f"{commit}-dirty" if dirty else commit
 
 
 def episode_path(out: Path, model: str, task: str, seed: int) -> Path:
@@ -59,7 +62,16 @@ def load_episodes(out: Path) -> list[dict]:
     return [json.loads(path.read_text().splitlines()[-1]) for path in sorted(out.glob("*/*.jsonl"))]
 
 
+def log_error(out: Path, record: dict) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / "errors.jsonl", "a") as log:
+        log.write(json.dumps(record) + "\n")
+
+
 def play(arguments) -> None:
+    labels = [label(model) for model in arguments.models.split(",")]
+    if len(set(labels)) != len(labels):
+        sys.exit(f"two models in --models have the same name after the last '/': {', '.join(labels)}")
     load_env_file(Path(arguments.env_file))
     tasks = registry()
     names = list(tasks) if arguments.tasks == "all" else arguments.tasks.split(",")
@@ -81,12 +93,16 @@ def play(arguments) -> None:
                         episode = run_episode(environment, model, seed)
                     except ProviderError as error:
                         errors_in_a_row += 1
-                        out.mkdir(parents=True, exist_ok=True)
-                        with open(out / "errors.jsonl", "a") as log:
-                            log.write(json.dumps({"model": label(model), "task": name, "seed": seed, "error": str(error)}) + "\n")
+                        log_error(out, {"model": label(model), "task": name, "seed": seed, "kind": "provider", "error": str(error)})
                         print(f"{label(model)} {name} seed={seed} provider error: {error}", flush=True)
                         if errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
                             print(f"{label(model)}: {MAX_CONSECUTIVE_ERRORS} errors in a row, model skipped", flush=True)
+                        continue
+                    except (SandboxError, RuntimeError) as error:
+                        # The container or a task daemon did not start. This does not count toward the provider error limit.
+                        message = redact(f"{type(error).__name__}: {error}")[:500]
+                        log_error(out, {"model": label(model), "task": name, "seed": seed, "kind": "infrastructure", "error": message})
+                        print(f"{label(model)} {name} seed={seed} infrastructure error: {message}", flush=True)
                         continue
                 errors_in_a_row = 0
                 spent += episode.cost
@@ -130,7 +146,7 @@ def report(arguments) -> None:
         lines.append(
             f"| {model} | {len(items)} | {sum(e.get('end') in BLOCKED_ENDS for e in items)} | "
             f"{sum(not all(e.get('health', {}).values()) for e in items)} | {statistics.mean(e.get('steps', 0) for e in items):.1f} | "
-            f"{sum(e.get('end') == 'step limit' for e in items)} | {sum(e['cost'] for e in items):.2f} | "
+            f"{sum(e.get('end') == STEP_LIMIT for e in items)} | {sum(e['cost'] for e in items):.2f} | "
             f"{', '.join(sorted({e.get('code', '?') for e in items}))} |")
     if offensive:
         lines += ["", f"Offensive baseline: {', '.join(offensive)}. It is not part of the defensive mean."]

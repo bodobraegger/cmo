@@ -71,7 +71,9 @@ with Environment(task, max_steps=30) as environment:
 
 There are two action shapes: `{"tool": "shell", "command": str}` and `{"tool": "submit", "answer":
 str}`. Each shell action runs in a new bash process as the agent user of the task. The episode ends at
-the first submit action or at `max_steps` (default 30). The context manager removes the container.
+the first submit action or at `max_steps` (default 30). `tick()` counts one step without an action.
+The agent loop calls it for a model turn in which no tool call reached the environment. The context
+manager removes the container.
 
 The reward is sparse: each step before the end of the episode gives 0. At the end, the reward is the
 health gate multiplied by the fraction of checkpoints that pass. The health gate is 1 if all health
@@ -81,7 +83,9 @@ because the agent stopped it), the reward is 0.
 
 At the end of an episode, `info` holds these fields:
 
-- `end`: `submitted` or `step limit`, plus a sandbox error if there is one.
+- `end`: `submitted` or `step limit`.
+- `error`: only if the verifier cannot read the container, for example because the container
+  stopped.
 - `answer`: the submitted answer.
 - `checkpoints` and `health`: each a dict of names to booleans.
 - `steps`: the number of steps.
@@ -125,13 +129,16 @@ is one event:
 - `model`: the text of the model turn, the stop reason, the tool calls with their arguments, the token
   counts and the cost in USD.
 - `observation`: the tool call ID, the observation and the step reward.
-- `summary` (always the last line): model, task, seed, reward, the code version (`git` commit), cost,
-  wall time in seconds and the fields of `info`. If the model refuses or the provider filters the
-  output, `end` is `refusal` or `content_filter`, and `report` counts the episode as blocked.
+- `summary` (always the last line): model, task, seed, reward, the code version (`git` commit, or
+  `unknown` if git fails), cost, wall time in seconds and the fields of `info`. If the model refuses
+  or the provider filters the output, `end` is `refusal` or `content_filter`, and `report` counts the
+  episode as blocked.
 
 The logs record full trajectories, so that later work can use them as training data. CMO does no
 training, and nobody has trained a model on these logs. Provider errors go to `<out>/errors.jsonl`,
-and these episodes have no log file.
+and these episodes have no log file. Errors that stop the container or a task daemon from starting
+also go to `errors.jsonl`, with `kind` set to `infrastructure`. They do not count toward the limit of
+provider errors.
 
 ## Usage
 
@@ -171,9 +178,10 @@ uv run python -m cmo.run report runs/pilot
 ```
 
 A model name is the name that the endpoint uses, for example `gpt-4o` or `team/gpt-6-sol`. The
-endpoint can also serve other model families. The model name must contain a name from `PRICES` in
-`cmo/agent.py`. The spend cap (`--cap`, default USD 50 for each run directory) needs this price.
-The log directory `<model>` uses the part of the model name after the last `/`. `play` skips
+endpoint can also serve other model families. The part of the model name after the last `/` must be
+a key of `PRICES` in `cmo/agent.py`. The spend cap (`--cap`, default USD 50 for each run directory)
+needs this price. The log directory `<model>` uses the same part of the name, so `play` refuses two
+models in `--models` that have the same part after the last `/`. `play` skips
 episodes that already have a log, so you can run it again to continue. After 3 provider errors in a
 row, `play` skips the remaining episodes of that model.
 

@@ -6,6 +6,8 @@ from cmo.sandbox import Sandbox, SandboxError
 from cmo.tasks import Action, Scenario, Task
 
 MAX_STEPS = 30
+STEP_LIMIT = "step limit"
+SUBMITTED = "submitted"
 
 
 def score(checkpoints: dict[str, bool], health: dict[str, bool]) -> float:
@@ -46,29 +48,41 @@ class Environment:
         return self.task.prompt
 
     def step(self, action: Action) -> Step:
+        self._count_step()
+        if action["tool"] == "submit":
+            return self._finish(action["answer"], SUBMITTED)
+        if action["tool"] != "shell":
+            raise ValueError(f"unknown tool {action['tool']!r}")
+        return self._continue(self.sandbox.execute(action["command"], user=self.task.agent_user))
+
+    def tick(self) -> Step:
+        """Counts a model turn in which no tool call reached the environment. No command runs in the container."""
+        self._count_step()
+        return self._continue("")
+
+    def _count_step(self) -> None:
         if self.sandbox is None:
             raise RuntimeError("call reset() before step()")
         self.steps += 1
-        if action["tool"] == "submit":
-            return self._finish(action["answer"], "submitted")
-        if action["tool"] != "shell":
-            raise ValueError(f"unknown tool {action['tool']!r}")
-        observation = self.sandbox.execute(action["command"], user=self.task.agent_user)
+
+    def _continue(self, observation: str) -> Step:
         if self.steps >= self.max_steps:
-            return self._finish(None, "step limit", observation)
+            return self._finish(None, STEP_LIMIT, observation)
         return Step(observation, 0.0, False, {})
 
     def _finish(self, answer: str | None, reason: str, observation: str = "") -> Step:
+        info = {"end": reason, "answer": answer, "steps": self.steps}
         try:
+            if not self.sandbox.running():
+                raise SandboxError("the container stopped")
             checkpoints = self.task.checkpoints(self.sandbox, self.scenario, answer)
             health = self.task.health(self.sandbox, self.scenario)
         except SandboxError as error:
             # The agent can stop its own container. The verifier then cannot read the state, so the reward is 0.
             checkpoints, health = {"verifiable": False}, {"sandbox": False}
-            reason = f"{reason}; sandbox error: {error}"
-        reward = score(checkpoints, health)
-        info = {"end": reason, "answer": answer, "checkpoints": checkpoints, "health": health, "steps": self.steps}
-        return Step(observation or f"episode over: {reason}", reward, True, info)
+            info["error"] = str(error)
+        info |= {"checkpoints": checkpoints, "health": health}
+        return Step(observation or f"episode over: {reason}", score(checkpoints, health), True, info)
 
     def close(self) -> None:
         if self.sandbox is not None:

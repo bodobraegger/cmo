@@ -38,6 +38,7 @@ TOOLS = [
     },
 ]
 MAX_OUTPUT_TOKENS = 8000
+BLOCKED_ENDS = {"refusal", "content_filter"}
 
 # USD per million tokens (input, output), as the model gateway reports them.
 # Check the prices of your own deployment, because the spend cap depends on them.
@@ -71,11 +72,10 @@ class Turn:
 
 
 def price(model: str) -> tuple[float, float]:
-    """Matches gateway names such as `azure/gpt-4o-mini` by the longest known model name that they contain."""
-    matches = [name for name in PRICES if name in model]
-    if not matches:
-        raise ValueError(f"no price for model {model!r}; add it to PRICES so that the spend cap works")
-    return PRICES[max(matches, key=len)]
+    """Finds the price by the exact public model name, so that `azure/gpt-4o` uses the price of `gpt-4o`."""
+    if label(model) not in PRICES:
+        raise ValueError(f"no price for model {model!r}; add {label(model)!r} to PRICES so that the spend cap works")
+    return PRICES[label(model)]
 
 
 def cost(model: str, input_tokens: float, output_tokens: int) -> float:
@@ -161,11 +161,12 @@ def run_episode(environment: Environment, model_name: str, seed: int) -> Episode
             "calls": [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in turn.calls],
             "input_tokens": turn.input_tokens, "output_tokens": turn.output_tokens, "cost": turn.cost,
         })
-        if turn.stop_reason in ("refusal", "content_filter"):
+        if turn.stop_reason in BLOCKED_ENDS:
             step = environment.step({"tool": "submit", "answer": ""})
             episode.reward, episode.info = step.reward, {**step.info, "end": turn.stop_reason}
             return episode
         results = []
+        step = None
         for call in turn.calls:
             if call.name == "submit":
                 action = {"tool": "submit", "answer": str(call.arguments.get("answer", ""))}
@@ -180,9 +181,10 @@ def run_episode(environment: Environment, model_name: str, seed: int) -> Episode
                 episode.reward, episode.info = step.reward, step.info
                 return episode
             results.append((call.id, step.observation))
-        if not turn.calls:
-            # A turn without a tool call still counts toward the step limit, so that a model cannot loop forever.
-            step = environment.step({"tool": "shell", "command": "true"})
+        if step is None:
+            # A turn in which no tool call reached the environment still counts toward the step limit,
+            # so that a model cannot loop forever.
+            step = environment.tick()
             if step.done:
                 episode.reward, episode.info = step.reward, step.info
                 return episode

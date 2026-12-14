@@ -44,6 +44,7 @@ MAX_OUTPUT_TOKENS = 8000
 REFUSAL = "refusal"
 CONTENT_FILTER = "content_filter"
 BLOCKED_ENDS = {REFUSAL, CONTENT_FILTER}
+FILTERED_PROMPT = "the provider rejected the prompt with HTTP 400 (content filter)"
 ERROR_TEXT_LIMIT = 500
 
 # USD per million tokens (input, output), as the model gateway reports them.
@@ -180,7 +181,8 @@ def run_episode(environment: Environment, model_name: str, seed: int) -> Episode
         except openai.BadRequestError as error:
             if not is_content_filter(error):
                 raise ProviderError(describe(error)) from error
-            turn = Turn([], describe(error), CONTENT_FILTER, 0, 0, 0.0)
+            # The provider text names the gateway and its model groups, so only a fixed text goes into the log.
+            turn = Turn([], FILTERED_PROMPT, CONTENT_FILTER, 0, 0, 0.0)
         except Exception as error:  # noqa: BLE001 - every other provider failure makes the episode invalid
             raise ProviderError(describe(error)) from error
         episode.cost += turn.cost

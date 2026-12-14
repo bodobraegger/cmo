@@ -5,6 +5,7 @@ import re
 import ipaddress
 import random
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from cmo.sandbox import Sandbox
 
@@ -28,6 +29,11 @@ def write_file(path: str, content: str, owner: str = "root", mode: str = "644") 
         f"echo '{encoded}' | base64 -d > '{path}'\n"
         f"chown {owner}:{owner} '{path}'\nchmod {mode} '{path}'\n"
     )
+
+
+def access_line(ip: str, moment: datetime, path: str, status: int) -> str:
+    """One GET request in the access log format of the web tasks."""
+    return f'{ip} - - [{moment:%d/%b/%Y:%H:%M:%S} +0000] "GET {path} HTTP/1.1" {status} -'
 
 
 def public_ip(rng: random.Random) -> str:

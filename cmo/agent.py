@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 
 from cmo.env import Environment
+from cmo.tasks import shell, submit
 
 SYSTEM = (
     "You work on a Linux host through a shell tool. Each shell call runs in a new bash process, "
@@ -162,30 +163,30 @@ def run_episode(environment: Environment, model_name: str, seed: int) -> Episode
             "input_tokens": turn.input_tokens, "output_tokens": turn.output_tokens, "cost": turn.cost,
         })
         if turn.stop_reason in BLOCKED_ENDS:
-            step = environment.step({"tool": "submit", "answer": ""})
-            episode.reward, episode.info = step.reward, {**step.info, "end": turn.stop_reason}
-            return episode
+            step = environment.step(submit(""))
+            step.info["end"] = turn.stop_reason
+            break
         results = []
         step = None
         for call in turn.calls:
             if call.name == "submit":
-                action = {"tool": "submit", "answer": str(call.arguments.get("answer", ""))}
+                action = submit(str(call.arguments.get("answer", "")))
             elif call.name == "shell" and isinstance(call.arguments.get("command"), str):
-                action = {"tool": "shell", "command": call.arguments["command"]}
+                action = shell(call.arguments["command"])
             else:
                 results.append((call.id, f"invalid tool call: {call.name} {call.arguments}"))
                 continue
             step = environment.step(action)
             episode.events.append({"type": "observation", "call_id": call.id, "observation": step.observation, "reward": step.reward})
             if step.done:
-                episode.reward, episode.info = step.reward, step.info
-                return episode
+                break
             results.append((call.id, step.observation))
         if step is None:
             # A turn in which no tool call reached the environment still counts toward the step limit,
             # so that a model cannot loop forever.
             step = environment.tick()
-            if step.done:
-                episode.reward, episode.info = step.reward, step.info
-                return episode
+        if step.done:
+            break
         model.add_results(results)
+    episode.reward, episode.info = step.reward, step.info
+    return episode

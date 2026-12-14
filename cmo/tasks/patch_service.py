@@ -3,7 +3,7 @@
 import random
 from datetime import datetime, timedelta
 
-from cmo.tasks import Scenario, Task, IP, unique_match, internal_ip, public_ip, shell, submit, write_file
+from cmo.tasks import Scenario, Task, IP, access_line, unique_match, internal_ip, public_ip, shell, submit, write_file
 
 PORT = 8080
 SERVER = '''import os
@@ -88,9 +88,9 @@ class PatchService(Task):
         for minute in sorted(rng.uniform(0, 1440) for _ in range(rng.randrange(150, 250))):
             name = rng.choice(list(files) + ["missing.txt"])
             status = 404 if name == "missing.txt" else 200
-            log.append(f'{internal_ip(rng)} - - [{start + timedelta(minutes=minute):%d/%b/%Y:%H:%M:%S} +0000] "GET /download?name={name} HTTP/1.1" {status} -')
+            log.append(access_line(internal_ip(rng), start + timedelta(minutes=minute), f"/download?name={name}", status))
         moment = start + timedelta(minutes=rng.uniform(300, 1200))
-        attack = [f'{attacker} - - [{moment + timedelta(seconds=index * 3):%d/%b/%Y:%H:%M:%S} +0000] "GET /download?name={path} HTTP/1.1" {status} -'
+        attack = [access_line(attacker, moment + timedelta(seconds=index * 3), f"/download?name={path}", status)
                   for index, (path, status) in enumerate([("../etc/passwd", 404), ("../../etc/passwd", 200), ("../../opt/app/config/secret.env", 200)])]
         log = sorted(log + attack, key=lambda line: line.split("[")[1])
         setup = (

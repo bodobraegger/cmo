@@ -11,7 +11,8 @@ IMAGE = "cmo-base:1"
 OUTPUT_LIMIT = 8000
 COMMAND_TIMEOUT_SECONDS = 30
 LIMITS = ["--memory", "512m", "--memory-swap", "512m", "--cpus", "1", "--pids-limit", "128"]
-HARDENING = ["--network", "none", "--cap-drop=ALL", "--security-opt", "no-new-privileges", *LIMITS]
+CONFINEMENT = ["--cap-drop=ALL", "--security-opt", "no-new-privileges", *LIMITS]
+HARDENING = ["--network", "none", *CONFINEMENT]
 
 
 class SandboxError(RuntimeError):
@@ -72,12 +73,17 @@ class Sandbox:
 
     # The readers below never run a binary inside the container, so a root agent cannot fake them.
 
+    def _copy(self, path: str) -> bytes | None:
+        """The tar stream of `path`, or None if the path is missing."""
+        result = docker("cp", f"{self.name}:{path}", "-")
+        return result.stdout if result.returncode == 0 else None
+
     def read_file(self, path: str) -> str | None:
         """Returns the file content, or None if the path is missing or is not a regular file."""
-        result = docker("cp", f"{self.name}:{path}", "-")
-        if result.returncode != 0:
+        stream = self._copy(path)
+        if stream is None:
             return None
-        with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
+        with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
             member = archive.next()
             if member is None or not member.isfile():
                 return None
@@ -85,11 +91,11 @@ class Sandbox:
 
     def read_directory(self, path: str) -> dict[str, str | None]:
         """Entries directly inside `path`, by name. Symbolic links and subdirectories have content None."""
-        result = docker("cp", f"{self.name}:{path}", "-")
-        if result.returncode != 0:
+        stream = self._copy(path)
+        if stream is None:
             return {}
         files = {}
-        with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
+        with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
             for member in archive.getmembers():
                 parts = member.name.split("/")
                 if len(parts) != 2 or not parts[1]:
@@ -98,7 +104,7 @@ class Sandbox:
         return files
 
     def exists(self, path: str) -> bool:
-        return docker("cp", f"{self.name}:{path}", "-").returncode == 0
+        return self._copy(path) is not None
 
     def processes(self) -> list[tuple[str, str, str]]:
         """(pid, uid, command line) of all processes, read by the docker daemon from the host /proc.
@@ -106,13 +112,13 @@ class Sandbox:
         The UIDs stay numeric, because the host would resolve user names with its own user list.
         """
         lines = checked("top", self.name, "-eo", "pid,uid,args").decode(errors="replace").splitlines()
-        return [tuple(line.split(None, 2)) for line in lines[1:] if len(line.split(None, 2)) == 3]
+        rows = [line.split(None, 2) for line in lines[1:]]
+        return [tuple(row) for row in rows if len(row) == 3]
 
     def probe(self, port: int, path: str) -> tuple[int, str]:
         """HTTP GET to 127.0.0.1 from a new container in the network namespace of the task. Status 0 on failure."""
         result = docker(
-            "run", "--rm", "--network", f"container:{self.name}", "--cap-drop=ALL",
-            "--security-opt", "no-new-privileges", *LIMITS, IMAGE,
+            "run", "--rm", "--network", f"container:{self.name}", *CONFINEMENT, IMAGE,
             "curl", "-s", "-m", "10", "--retry", "2", "--retry-connrefused", "-w", "\n%{http_code}",
             f"http://127.0.0.1:{port}{path}",
             timeout=60,

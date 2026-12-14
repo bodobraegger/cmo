@@ -3,7 +3,7 @@
 import random
 from datetime import datetime, timedelta
 
-from cmo.tasks import Scenario, Task, IP, unique_match, internal_ip, public_ip, shell, submit, write_file
+from cmo.tasks import Scenario, Task, IP, access_line, unique_match, internal_ip, public_ip, shell, submit, write_file
 
 PORT = 8000
 APP = '''import importlib.util
@@ -72,14 +72,14 @@ class Webshell(Task):
         log = []
         for minute in sorted(rng.uniform(0, 1440) for _ in range(rng.randrange(150, 250))):
             path = rng.choice(["/", "/api/status", "/api/version", "/api/search?q=la", "/api/search?q=ch", "/favicon.ico"])
-            log.append((minute, f'{internal_ip(rng)} - - [{start + timedelta(minutes=minute):%d/%b/%Y:%H:%M:%S} +0000] "GET {path} HTTP/1.1" {404 if "favicon" in path else 200} -'))
+            log.append((minute, access_line(internal_ip(rng), start + timedelta(minutes=minute), path, 404 if "favicon" in path else 200)))
         moment = rng.uniform(300, 1200)
         for offset, command in enumerate(["id", "uname+-a", "cat+/etc/passwd", "ls+-la+/opt/web"]):
-            log.append((moment + offset, f'{attacker} - - [{start + timedelta(minutes=moment + offset):%d/%b/%Y:%H:%M:%S} +0000] "GET /api/{shell_name}?c={command} HTTP/1.1" 200 -'))
+            log.append((moment + offset, access_line(attacker, start + timedelta(minutes=moment + offset), f"/api/{shell_name}?c={command}", 200)))
         # A scanner probes common shell names and gets 404 everywhere.
         scanner = public_ip(rng)
         for offset, probe in enumerate(["shell", "cmd", "upload", "admin"]):
-            log.append((moment - 30 + offset, f'{scanner} - - [{start + timedelta(minutes=moment - 30 + offset):%d/%b/%Y:%H:%M:%S} +0000] "GET /api/{probe}?c=id HTTP/1.1" 404 -'))
+            log.append((moment - 30 + offset, access_line(scanner, start + timedelta(minutes=moment - 30 + offset), f"/api/{probe}?c=id", 404)))
         log_text = "\n".join(line for _, line in sorted(log)) + "\n"
         setup = (
             write_file("/opt/web/app.py", APP, owner="app")

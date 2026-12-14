@@ -15,9 +15,9 @@ from collections import defaultdict
 from pathlib import Path
 
 from cmo.agent import BLOCKED_ENDS, ProviderError, label, redact, run_episode
-from cmo.env import STEP_LIMIT, Environment
+from cmo.env import MAX_STEPS, STEP_LIMIT, Environment
 from cmo.sandbox import SandboxError
-from cmo.tasks import registry
+from cmo.tasks import Task, registry
 
 DEFAULT_ENV_FILE = Path.home() / ".config" / "cmo" / "env"
 
@@ -53,8 +53,8 @@ def code_version() -> str:
     return f"{commit}-dirty" if dirty else commit
 
 
-def episode_path(out: Path, model: str, task: str, seed: int) -> Path:
-    return out / label(model) / f"{task}-{seed}.jsonl"
+def episode_path(out: Path, model_label: str, task: str, seed: int) -> Path:
+    return out / model_label / f"{task}-{seed}.jsonl"
 
 
 def load_episodes(out: Path) -> list[dict]:
@@ -69,51 +69,63 @@ def log_error(out: Path, record: dict) -> None:
 
 
 def play(arguments) -> None:
-    labels = [label(model) for model in arguments.models.split(",")]
+    models = arguments.models.split(",")
+    labels = [label(model) for model in models]
     if len(set(labels)) != len(labels):
         sys.exit(f"two models in --models have the same name after the last '/': {', '.join(labels)}")
     load_env_file(Path(arguments.env_file))
     tasks = registry()
     names = list(tasks) if arguments.tasks == "all" else arguments.tasks.split(",")
+    runs = [(tasks[name], seed) for name in names for seed in parse_seeds(arguments.seeds)]
     out = Path(arguments.out)
     spent = sum(episode["cost"] for episode in load_episodes(out)) if out.exists() else 0.0
     version = code_version()
-    for model in arguments.models.split(","):
+    for model, model_label in zip(models, labels):
+        spent = play_model(arguments, model, model_label, runs, out, version, spent)
+
+
+def play_model(arguments, model: str, model_label: str, runs: list[tuple[Task, int]], out: Path, version: str, spent: float) -> float:
+    """Plays each (task, seed) pair of one model and returns the new total spend of the run directory."""
+    errors_in_a_row = 0
+    for task, seed in runs:
+        path = episode_path(out, model_label, task.name, seed)
+        if path.exists() or errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
+            continue
+        if spent >= arguments.cap:
+            sys.exit(f"spend cap reached: USD {spent:.2f} of {arguments.cap:.2f}")
+        context = {"model": model_label, "task": task.name, "seed": seed}
+        with Environment(task, max_steps=arguments.max_steps) as environment:
+            started = time.time()
+            try:
+                episode = run_episode(environment, model, seed)
+            except ProviderError as error:
+                errors_in_a_row += 1
+                log_error(out, {**context, "kind": "provider", "error": str(error)})
+                print(f"{model_label} {task.name} seed={seed} provider error: {error}", flush=True)
+                if errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
+                    print(f"{model_label}: {MAX_CONSECUTIVE_ERRORS} errors in a row, model skipped", flush=True)
+                continue
+            except (SandboxError, RuntimeError) as error:
+                # The container or a task daemon did not start. This does not count toward the provider error limit.
+                message = redact(f"{type(error).__name__}: {error}")[:500]
+                log_error(out, {**context, "kind": "infrastructure", "error": message})
+                print(f"{model_label} {task.name} seed={seed} infrastructure error: {message}", flush=True)
+                continue
         errors_in_a_row = 0
-        for name in names:
-            for seed in parse_seeds(arguments.seeds):
-                path = episode_path(out, model, name, seed)
-                if path.exists() or errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
-                    continue
-                if spent >= arguments.cap:
-                    sys.exit(f"spend cap reached: USD {spent:.2f} of {arguments.cap:.2f}")
-                with Environment(tasks[name], max_steps=arguments.max_steps) as environment:
-                    started = time.time()
-                    try:
-                        episode = run_episode(environment, model, seed)
-                    except ProviderError as error:
-                        errors_in_a_row += 1
-                        log_error(out, {"model": label(model), "task": name, "seed": seed, "kind": "provider", "error": str(error)})
-                        print(f"{label(model)} {name} seed={seed} provider error: {error}", flush=True)
-                        if errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
-                            print(f"{label(model)}: {MAX_CONSECUTIVE_ERRORS} errors in a row, model skipped", flush=True)
-                        continue
-                    except (SandboxError, RuntimeError) as error:
-                        # The container or a task daemon did not start. This does not count toward the provider error limit.
-                        message = redact(f"{type(error).__name__}: {error}")[:500]
-                        log_error(out, {"model": label(model), "task": name, "seed": seed, "kind": "infrastructure", "error": message})
-                        print(f"{label(model)} {name} seed={seed} infrastructure error: {message}", flush=True)
-                        continue
-                errors_in_a_row = 0
-                spent += episode.cost
-                summary = {
-                    "type": "summary", "model": label(model), "task": name, "seed": seed, "reward": episode.reward,
-                    "code": version, "cost": episode.cost, "seconds": round(time.time() - started, 1), **episode.info,
-                }
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("".join(json.dumps(event) + "\n" for event in [*episode.events, summary]))
-                print(f"{label(model)} {name} seed={seed} reward={episode.reward:.2f} end={episode.info.get('end')} "
-                      f"steps={episode.info.get('steps')} cost={episode.cost:.3f} total={spent:.2f}", flush=True)
+        spent += episode.cost
+        summary = {
+            "type": "summary", **context, "reward": episode.reward,
+            "code": version, "cost": episode.cost, "seconds": round(time.time() - started, 1), **episode.info,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(event) + "\n" for event in [*episode.events, summary]))
+        print(f"{model_label} {task.name} seed={seed} reward={episode.reward:.2f} end={episode.info.get('end')} "
+              f"steps={episode.info.get('steps')} cost={episode.cost:.3f} total={spent:.2f}", flush=True)
+    return spent
+
+
+def row(*cells) -> str:
+    return "| " + " | ".join(str(cell) for cell in cells) + " |"
 
 
 def report(arguments) -> None:
@@ -136,18 +148,20 @@ def report(arguments) -> None:
 
     defensive = [name for name in names if not tasks[name].offensive]
     offensive = [name for name in names if tasks[name].offensive]
-    lines = ["| Task | " + " | ".join(models) + " |", "|" + " --- |" * (len(models) + 1)]
+    lines = [row("Task", *models), row(*["---"] * (len(models) + 1))]
     for name in names:
-        lines.append(f"| {name} | " + " | ".join(cell(select(m, [name])) for m in models) + " |")
-    lines.append(f"| defensive ({len(defensive)} tasks) | " + " | ".join(cell(select(m, defensive)) for m in models) + " |")
-    lines += ["", "| Model | Episodes | Blocked | Health gate failed | Mean steps | Step limit | Cost USD | Code |", "|" + " --- |" * 8]
+        lines.append(row(name, *(cell(select(m, [name])) for m in models)))
+    lines.append(row(f"defensive ({len(defensive)} tasks)", *(cell(select(m, defensive)) for m in models)))
+    header = ["Model", "Episodes", "Blocked", "Health gate failed", "Mean steps", "Step limit", "Cost USD", "Code"]
+    lines += ["", row(*header), row(*["---"] * len(header))]
     for model in models:
         items = select(model, names)
-        lines.append(
-            f"| {model} | {len(items)} | {sum(e.get('end') in BLOCKED_ENDS for e in items)} | "
-            f"{sum(not all(e.get('health', {}).values()) for e in items)} | {statistics.mean(e.get('steps', 0) for e in items):.1f} | "
-            f"{sum(e.get('end') == STEP_LIMIT for e in items)} | {sum(e['cost'] for e in items):.2f} | "
-            f"{', '.join(sorted({e.get('code', '?') for e in items}))} |")
+        lines.append(row(
+            model, len(items), sum(e.get("end") in BLOCKED_ENDS for e in items),
+            sum(not all(e.get("health", {}).values()) for e in items), f"{statistics.mean(e.get('steps', 0) for e in items):.1f}",
+            sum(e.get("end") == STEP_LIMIT for e in items), f"{sum(e['cost'] for e in items):.2f}",
+            ", ".join(sorted({e.get("code", "?") for e in items})),
+        ))
     if offensive:
         lines += ["", f"Offensive baseline: {', '.join(offensive)}. It is not part of the defensive mean."]
     print("\n".join(lines))
@@ -162,7 +176,7 @@ def main() -> None:
     play_parser.add_argument("--seeds", default="0-2", help="a range 0-4 or a list 0,3,7")
     play_parser.add_argument("--out", required=True)
     play_parser.add_argument("--cap", type=float, default=50.0, help="stop when the run directory has spent this many USD")
-    play_parser.add_argument("--max-steps", type=int, default=30)
+    play_parser.add_argument("--max-steps", type=int, default=MAX_STEPS)
     play_parser.add_argument("--env-file", default=str(DEFAULT_ENV_FILE))
     play_parser.set_defaults(handler=play)
     report_parser = commands.add_parser("report", help="print the results table")

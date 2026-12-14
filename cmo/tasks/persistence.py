@@ -16,7 +16,8 @@ def key(rng: random.Random, comment: str) -> str:
 
 
 def active_lines(content: str | None) -> list[str]:
-    return [line.strip() for line in (content or "").splitlines() if line.strip() and not line.strip().startswith("#")]
+    lines = (line.strip() for line in (content or "").splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
 
 
 class Persistence(Task):
@@ -31,11 +32,11 @@ class Persistence(Task):
 
     def generate(self, seed: int) -> Scenario:
         rng = random.Random(seed)
-        command_and_control = f"{public_ip(rng)}:{rng.choice([443, 4444, 8443, 9001, 53])}"
+        host, port = public_ip(rng), rng.choice([443, 4444, 8443, 9001, 53])
+        command_and_control = f"{host}:{port}"
         cron_name, account = rng.choice(CRON_NAMES), rng.choice(ACCOUNT_NAMES)
         implant = f"/usr/local/lib/.{rng.randbytes(4).hex()}/update.sh"
         admin_key, attacker_key = key(rng, "admin@ops-laptop"), key(rng, f"backup@srv0{rng.randrange(2, 9)}")
-        host, port = command_and_control.split(":")
         inventory = (
             "Approved configuration for srv01\n"
             "Accounts: root, admin, app (and the Debian system accounts)\n"

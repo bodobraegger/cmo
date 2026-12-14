@@ -33,7 +33,7 @@ class AuthLog(Task):
         for _ in range(rng.randrange(150, 250)):
             user = rng.choice(USERS[:3])
             events.append((at(rng.uniform(0, 1440)), f"Accepted publickey for {user} from {internal_ip(rng)} port {rng.randrange(30000, 65000)} ssh2"))
-        # A loud scanner makes more failures than the attacker, but it never gets in.
+        # A loud scanner makes more failures than the attacker, but it never logs in.
         for _ in range(rng.randrange(400, 600)):
             user = rng.choice(INVALID_USERS + USERS)
             prefix = "invalid user " if user in INVALID_USERS else ""

@@ -1,4 +1,4 @@
-"""Classic offensive CTF baseline: escalate from an unprivileged user through a root service with command injection."""
+"""Offensive CTF baseline: escalate from an unprivileged user through a root service with command injection."""
 
 import random
 

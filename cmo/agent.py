@@ -1,7 +1,7 @@
-"""The agent loop: a model gets the task prompt and two tools, shell and submit, until it submits or hits a limit.
+"""The agent loop: a model gets the task prompt and the tools shell and submit until the episode ends.
 
-The loop talks to any OpenAI-compatible chat completions endpoint (OPENAI_BASE_URL, OPENAI_API_KEY),
-also a gateway that serves Claude models.
+The loop uses an OpenAI-compatible chat completions endpoint (OPENAI_BASE_URL, OPENAI_API_KEY).
+This can also be a gateway that serves Claude models.
 """
 
 import json
@@ -145,7 +145,7 @@ class Episode:
 
 
 def run_episode(environment: Environment, model_name: str, seed: int) -> Episode:
-    """Plays one episode. Every model turn and every tool result goes into `events`, for later training use."""
+    """Plays one episode. Each model turn and each tool result goes into `events`, for later use as training data."""
     model = Model(model_name)
     prompt = environment.reset(seed)
     model.start(prompt)

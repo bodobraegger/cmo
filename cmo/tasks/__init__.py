@@ -76,7 +76,10 @@ class Task:
         raise NotImplementedError
 
     def degenerate(self, scenario: Scenario) -> dict[str, list[Action]]:
-        """Reward-hacking policies. The scoring check requires reward 0.0 for each."""
+        """Degenerate policies: shortcuts that try to get reward without a correct response.
+
+        The scoring check requires reward 0.0 for each.
+        """
         raise NotImplementedError
 
 

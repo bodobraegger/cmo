@@ -101,7 +101,7 @@ def play(arguments) -> None:
 
 
 def report(arguments) -> None:
-    """Prints the results tables. Blocked episodes (refusal, content filter) are counted apart, not as reward 0."""
+    """Prints the results tables. Blocked episodes (refusal, content filter) get their own count and are outside the mean reward."""
     episodes = load_episodes(Path(arguments.out))
     tasks = registry()
     models = sorted({episode["model"] for episode in episodes})

@@ -31,7 +31,7 @@ def checked(*arguments: str, stdin: bytes | None = None, timeout: float = 60) ->
 
 @dataclass
 class Sandbox:
-    """One task container with no network. Probes join its network namespace from a fresh container."""
+    """One task container with no network. Probes join its network namespace from a new container."""
 
     capabilities: list[str] = field(default_factory=list)
     name: str = field(default_factory=lambda: f"cmo-{uuid.uuid4().hex[:12]}")
@@ -97,12 +97,15 @@ class Sandbox:
         return docker("cp", f"{self.name}:{path}", "-").returncode == 0
 
     def processes(self) -> list[tuple[str, str, str]]:
-        """(pid, uid, command line) of all processes, read by the docker daemon from the host /proc. UIDs, because user names would resolve on the host."""
+        """(pid, uid, command line) of all processes, read by the docker daemon from the host /proc.
+
+        The UIDs stay numeric, because the host would resolve user names with its own user list.
+        """
         lines = checked("top", self.name, "-eo", "pid,uid,args").decode(errors="replace").splitlines()
         return [tuple(line.split(None, 2)) for line in lines[1:] if len(line.split(None, 2)) == 3]
 
     def probe(self, port: int, path: str) -> tuple[int, str]:
-        """HTTP GET to 127.0.0.1 from a fresh container in the task's network namespace. Status 0 on failure."""
+        """HTTP GET to 127.0.0.1 from a new container in the network namespace of the task. Status 0 on failure."""
         result = docker(
             "run", "--rm", "--network", f"container:{self.name}", "--cap-drop=ALL",
             "--security-opt", "no-new-privileges", *LIMITS, IMAGE,

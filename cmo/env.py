@@ -1,4 +1,4 @@
-"""The RL interface: reset(seed) -> observation, step(action) -> (observation, reward, done, info)."""
+"""The RL interface: reset(seed) returns the prompt, step(action) returns a Step (observation, reward, done, info)."""
 
 from dataclasses import dataclass
 

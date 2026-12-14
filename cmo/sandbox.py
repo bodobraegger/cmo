@@ -1,6 +1,7 @@
 """Docker sandbox for one episode. All calls go through the docker CLI."""
 
 import io
+import shlex
 import subprocess
 import tarfile
 import uuid
@@ -52,7 +53,7 @@ class Sandbox:
 
     def execute(self, command: str, user: str = "root") -> str:
         """Runs one agent command. `head -c` inside the container limits the bytes that reach the host."""
-        wrapped = f"timeout {COMMAND_TIMEOUT_SECONDS} bash -c {_quote(command)} 2>&1 | head -c {OUTPUT_LIMIT + 1}; exit ${{PIPESTATUS[0]}}"
+        wrapped = f"timeout {COMMAND_TIMEOUT_SECONDS} bash -c {shlex.quote(command)} 2>&1 | head -c {OUTPUT_LIMIT + 1}; exit ${{PIPESTATUS[0]}}"
         try:
             result = docker(
                 "exec", "-u", user, "-w", "/root" if user == "root" else f"/home/{user}",
@@ -112,6 +113,3 @@ class Sandbox:
         body, _, status = result.stdout.decode(errors="replace").rpartition("\n")
         return (int(status) if status.isdigit() else 0), body
 
-
-def _quote(text: str) -> str:
-    return "'" + text.replace("'", "'\\''") + "'"

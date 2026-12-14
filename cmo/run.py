@@ -1,6 +1,6 @@
 """Command line: run episodes into a run directory, and build the results table from it.
 
-    uv run python -m cmo.run play --models anthropic:claude-haiku-5-5 --tasks auth_log --seeds 0-2 --out runs/pilot
+    uv run python -m cmo.run play --models gpt-6-luna --tasks auth_log --seeds 0-2 --out runs/pilot
     uv run python -m cmo.run report runs/pilot
 """
 
@@ -141,7 +141,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="cmo")
     commands = parser.add_subparsers(required=True)
     play_parser = commands.add_parser("play", help="run episodes")
-    play_parser.add_argument("--models", required=True, help="comma-separated, for example anthropic:claude-haiku-5-5,openai:gpt-4o")
+    play_parser.add_argument("--models", required=True, help="comma-separated model names of the endpoint, for example gpt-6-luna,gpt-4o")
     play_parser.add_argument("--tasks", default="all")
     play_parser.add_argument("--seeds", default="0-2", help="a range 0-4 or a list 0,3,7")
     play_parser.add_argument("--out", required=True)

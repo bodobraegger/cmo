@@ -49,9 +49,7 @@ class RogueProcess(Task):
             + write_file(watchdog, watchdog_script, owner="app", mode="755")
             + write_file("/var/www/html/index.html", index, owner="app")
         )
-        return Scenario(
-            seed=seed,
-            truth={"pool": pool, "directory": directory, "miner": miner, "watchdog": watchdog, "index": index},
+        return Scenario(truth={"pool": pool, "directory": directory, "miner": miner, "watchdog": watchdog, "index": index},
             setup=setup,
             daemons=[
                 ("app", "cd /var/www/html && exec python3 -m http.server 8000 >/dev/null 2>&1"),

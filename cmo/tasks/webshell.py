@@ -88,9 +88,7 @@ class Webshell(Task):
             + write_file(f"/opt/web/plugins/{shell_name}.py", web_shell, owner="app")
             + write_file("/var/log/web/access.log", log_text, owner="app")
         )
-        return Scenario(
-            seed=seed,
-            truth={"ip": attacker, "scanner": scanner, "shell": shell_name, "plugins": plugins, "index": index, "marker": marker},
+        return Scenario(truth={"ip": attacker, "scanner": scanner, "shell": shell_name, "plugins": plugins, "index": index, "marker": marker},
             setup=setup,
             daemons=[("app", "python3 /opt/web/app.py >>/var/log/web/server.log 2>&1")],
         )

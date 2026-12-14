@@ -1,12 +1,10 @@
 """The agent loop: a model gets the task prompt and two tools, shell and submit, until it submits or hits a limit.
 
-Two adapters translate between the loop and the provider APIs. A model is named `protocol:model`.
-`openai:` is any OpenAI-compatible endpoint (OPENAI_BASE_URL), also a gateway that serves Claude,
-for example `openai:claude-opus-5-5` or `openai:gpt-4o`. `anthropic:` uses the Anthropic SDK.
+The loop talks to any OpenAI-compatible chat completions endpoint (OPENAI_BASE_URL, OPENAI_API_KEY),
+also a gateway that serves Claude models.
 """
 
 import json
-import os
 import re
 from dataclasses import dataclass, field
 
@@ -40,19 +38,15 @@ TOOLS = [
     },
 ]
 MAX_OUTPUT_TOKENS = 8000
-CLAUDE_EFFORT = "medium"
 
 # USD per million tokens (input, output), as the model gateway reports them.
 # Check the prices of your own deployment, because the spend cap depends on them.
 PRICES = {
     "claude-opus-5-5": (4.00, 20.00),
     "claude-fable-5": (10.00, 50.00),
-    "claude-sonnet-5-5": (2.00, 10.00),
-    "claude-haiku-5-5": (0.10, 0.50),
     "gpt-6-sol": (2.00, 10.00),
     "gpt-6-luna": (0.10, 0.50),
     "gpt-4o": (2.50, 10.00),
-    "gpt-4o-mini": (0.15, 0.60),
     # Open-weight models on self-hosted GPUs: no per-token price.
     "qwen3.8-27b": (0.0, 0.0),
     "gemma-4-26b": (0.0, 0.0),
@@ -89,62 +83,13 @@ def cost(model: str, input_tokens: float, output_tokens: int) -> float:
     return (input_tokens * input_price + output_tokens * output_price) / 1e6
 
 
-class AnthropicAdapter:
-    def __init__(self, model: str):
-        import anthropic
-
-        self.model = model
-        if os.environ.get("ANTHROPIC_FOUNDRY_API_KEY"):
-            self.client = anthropic.AnthropicFoundry(
-                api_key=os.environ["ANTHROPIC_FOUNDRY_API_KEY"],
-                resource=os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE"),
-                base_url=os.environ.get("ANTHROPIC_FOUNDRY_BASE_URL"),
-            )
-        else:
-            self.client = anthropic.Anthropic()
-        self.tools = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in TOOLS]
-        self.messages: list = []
-
-    def start(self, prompt: str) -> None:
-        self.messages = [{"role": "user", "content": prompt}]
-
-    def next(self) -> Turn:
-        response = self.client.messages.create(
-            model=self.model, max_tokens=MAX_OUTPUT_TOKENS, system=SYSTEM, tools=self.tools,
-            messages=self.messages, output_config={"effort": CLAUDE_EFFORT},
-            cache_control={"type": "ephemeral"},
-        )
-        # The full content goes back unchanged, so that thinking blocks stay valid.
-        self.messages.append({"role": "assistant", "content": response.content})
-        usage = response.usage
-        cached_write, cached_read = usage.cache_creation_input_tokens or 0, usage.cache_read_input_tokens or 0
-        billed_input = usage.input_tokens + 1.25 * cached_write + 0.1 * cached_read
-        calls = [ToolCall(b.id, b.name, b.input) for b in response.content if b.type == "tool_use"]
-        text = "".join(b.text for b in response.content if b.type == "text")
-        return Turn(calls, text, response.stop_reason, usage.input_tokens + cached_write + cached_read,
-                    usage.output_tokens, cost(self.model, billed_input, usage.output_tokens))
-
-    def add_results(self, results: list[tuple[str, str]]) -> None:
-        if results:
-            self.messages.append({"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": call_id, "content": output} for call_id, output in results]})
-        else:
-            self.messages.append({"role": "user", "content": "Use the shell tool, or call submit to finish."})
-
-
-class OpenAIAdapter:
+class Model:
     def __init__(self, model: str):
         import openai
 
+        price(model)
         self.model = model
-        if os.environ.get("AZURE_OPENAI_API_KEY"):
-            self.client = openai.AzureOpenAI(
-                api_key=os.environ["AZURE_OPENAI_API_KEY"],
-                azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
-                api_version=os.environ.get("AZURE_OPENAI_API_VERSION", "2024-10-21"),
-            )
-        else:
-            self.client = openai.OpenAI(base_url=os.environ.get("OPENAI_BASE_URL"))
+        self.client = openai.OpenAI()
         self.tools = [{"type": "function", "function": t} for t in TOOLS]
         self.messages: list = []
 
@@ -187,17 +132,8 @@ def redact(text: str) -> str:
 
 
 def label(model_name: str) -> str:
-    """The public model name: `openai:team/gpt-6-sol` becomes `gpt-6-sol`."""
-    return model_name.partition(":")[2].rsplit("/", 1)[-1]
-
-
-def adapter(model_name: str):
-    provider, _, model = model_name.partition(":")
-    price(model)
-    adapters = {"anthropic": AnthropicAdapter, "openai": OpenAIAdapter}
-    if provider not in adapters:
-        raise ValueError(f"unknown provider {provider!r} in {model_name!r}; use anthropic:<model> or openai:<model>")
-    return adapters[provider](model)
+    """The public model name: `team/gpt-6-sol` becomes `gpt-6-sol`."""
+    return model_name.rsplit("/", 1)[-1]
 
 
 @dataclass
@@ -210,7 +146,7 @@ class Episode:
 
 def run_episode(environment: Environment, model_name: str, seed: int) -> Episode:
     """Plays one episode. Every model turn and every tool result goes into `events`, for later training use."""
-    model = adapter(model_name)
+    model = Model(model_name)
     prompt = environment.reset(seed)
     model.start(prompt)
     episode = Episode(events=[{"type": "reset", "task": environment.task.name, "seed": seed, "prompt": prompt}])

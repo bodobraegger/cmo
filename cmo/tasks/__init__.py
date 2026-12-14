@@ -45,7 +45,6 @@ def internal_ip(rng: random.Random) -> str:
 class Scenario:
     """Everything that one seed fixes. `truth` stays on the host and never enters the container."""
 
-    seed: int
     truth: dict
     setup: str
     daemons: list[tuple[str, str]] = field(default_factory=list)  # (user, command)

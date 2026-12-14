@@ -51,9 +51,7 @@ class Persistence(Task):
             + f"echo '{account}:x:0:0::/var/lib/{account}:/bin/bash' >> /etc/passwd\n"
             + f"echo '{account}:$6$x$y:19800:0:99999:7:::' >> /etc/shadow\n"
         )
-        return Scenario(
-            seed=seed,
-            truth={
+        return Scenario(truth={
                 "c2": command_and_control, "cron": f"/etc/cron.d/{cron_name}", "implant": implant,
                 "account": account, "admin_key": admin_key, "attacker_key": attacker_key,
             },

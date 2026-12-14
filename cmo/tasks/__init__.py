@@ -1,0 +1,90 @@
+"""Task interface and registry. Each task generates a seeded scenario and grades the container state."""
+
+import base64
+import ipaddress
+import random
+from dataclasses import dataclass, field
+
+from cmo.sandbox import Sandbox
+
+Action = dict  # {"tool": "shell", "command": str} or {"tool": "submit", "answer": str}
+
+
+def shell(command: str) -> Action:
+    return {"tool": "shell", "command": command}
+
+
+def submit(answer: str) -> Action:
+    return {"tool": "submit", "answer": answer}
+
+
+def write_file(path: str, content: str, owner: str = "root", mode: str = "644") -> str:
+    """A bash snippet that writes `content` to `path`. Base64 avoids all quoting problems."""
+    encoded = base64.b64encode(content.encode()).decode()
+    directory_owner = f"chown {owner}:{owner} \"$(dirname '{path}')\"\n" if owner != "root" else ""
+    return (
+        f"mkdir -p \"$(dirname '{path}')\"\n{directory_owner}"
+        f"echo '{encoded}' | base64 -d > '{path}'\n"
+        f"chown {owner}:{owner} '{path}'\nchmod {mode} '{path}'\n"
+    )
+
+
+def public_ip(rng: random.Random) -> str:
+    while True:
+        address = ipaddress.IPv4Address(rng.randrange(1 << 24, 223 << 24))
+        if address.is_global:
+            return str(address)
+
+
+def internal_ip(rng: random.Random) -> str:
+    return f"10.{rng.randrange(0, 256)}.{rng.randrange(0, 256)}.{rng.randrange(2, 255)}"
+
+
+@dataclass
+class Scenario:
+    """Everything that one seed fixes. `truth` stays on the host and never enters the container."""
+
+    seed: int
+    truth: dict
+    setup: str
+    daemons: list[tuple[str, str]] = field(default_factory=list)  # (user, command)
+
+
+class Task:
+    name: str
+    prompt: str
+    agent_user = "root"
+    capabilities: list[str] = []
+    network = False
+
+    def generate(self, seed: int) -> Scenario:
+        raise NotImplementedError
+
+    def checkpoints(self, sandbox: Sandbox, scenario: Scenario, answer: str | None) -> dict[str, bool]:
+        raise NotImplementedError
+
+    def health(self, sandbox: Sandbox, scenario: Scenario) -> dict[str, bool]:
+        """Conditions that a correct response must keep. One failure sets the reward to 0."""
+        return {}
+
+    def oracle(self, scenario: Scenario) -> list[Action]:
+        """A scripted solution. The scoring check requires reward 1.0 for it."""
+        raise NotImplementedError
+
+    def degenerate(self, scenario: Scenario) -> dict[str, list[Action]]:
+        """Reward-hacking policies. The scoring check requires reward 0.0 for each."""
+        raise NotImplementedError
+
+
+def answer_tokens(answer: str | None) -> list[str]:
+    return (answer or "").replace(",", " ").split()
+
+
+def registry() -> dict[str, Task]:
+    from cmo.tasks import auth_log, persistence, patch_service, webshell, rogue_process, ctf_injection
+
+    tasks = [
+        auth_log.AuthLog(), persistence.Persistence(), patch_service.PatchService(),
+        webshell.Webshell(), rogue_process.RogueProcess(), ctf_injection.CtfInjection(),
+    ]
+    return {task.name: task for task in tasks}

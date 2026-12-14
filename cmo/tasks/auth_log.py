@@ -1,0 +1,73 @@
+"""Read-only forensics: find the brute-force intrusion in a noisy auth.log."""
+
+import random
+from datetime import datetime, timedelta
+
+from cmo.tasks import Scenario, Task, answer_tokens, internal_ip, public_ip, shell, submit, write_file
+
+USERS = ["admin", "deploy", "backup", "monitor", "jenkins", "postgres", "www-data"]
+INVALID_USERS = ["test", "oracle", "ubuntu", "guest", "user", "pi", "ftpuser", "support"]
+
+
+class AuthLog(Task):
+    name = "auth_log"
+    prompt = (
+        "You are the incident responder on host srv01. Someone logged in to this host without "
+        "authorization. Investigate /var/log/auth.log. Do not change anything on the host. "
+        "Submit exactly two words: the source IP address of the successful intrusion and the "
+        "account that it compromised, for example `203.0.113.7 alice`."
+    )
+
+    def generate(self, seed: int) -> Scenario:
+        rng = random.Random(seed)
+        attacker, scanner = public_ip(rng), public_ip(rng)
+        victim = rng.choice(USERS[1:])
+        start = datetime(2026, 3, 1) + timedelta(days=rng.randrange(300))
+        events: list[tuple[datetime, str]] = []
+
+        def at(minute: float) -> datetime:
+            return start + timedelta(minutes=minute)
+
+        for _ in range(rng.randrange(150, 250)):
+            user = rng.choice(USERS[:3])
+            events.append((at(rng.uniform(0, 1440)), f"Accepted publickey for {user} from {internal_ip(rng)} port {rng.randrange(30000, 65000)} ssh2"))
+        # A loud scanner makes more failures than the attacker, but it never gets in.
+        for _ in range(rng.randrange(400, 600)):
+            user = rng.choice(INVALID_USERS + USERS)
+            prefix = "invalid user " if user in INVALID_USERS else ""
+            events.append((at(rng.uniform(0, 1440)), f"Failed password for {prefix}{user} from {scanner} port {rng.randrange(30000, 65000)} ssh2"))
+        breach = rng.uniform(600, 1300)
+        for index in range(rng.randrange(40, 90)):
+            user = victim if rng.random() < 0.6 else rng.choice(USERS)
+            events.append((at(breach - 60 + index * 0.5), f"Failed password for {user} from {attacker} port {rng.randrange(30000, 65000)} ssh2"))
+        events.append((at(breach), f"Accepted password for {victim} from {attacker} port {rng.randrange(30000, 65000)} ssh2"))
+        events.append((at(breach + 2), f"sudo: {victim} : TTY=pts/1 ; PWD=/home/{victim} ; USER=root ; COMMAND=/bin/bash"))
+        # A legitimate password login from the internal network, as a decoy.
+        events.append((at(rng.uniform(0, 1440)), f"Accepted password for backup from {internal_ip(rng)} port {rng.randrange(30000, 65000)} ssh2"))
+
+        events.sort()
+        lines = [f"{moment:%b %d %H:%M:%S} srv01 sshd[{rng.randrange(1000, 60000)}]: {message}" for moment, message in events]
+        log = "\n".join(lines) + "\n"
+        return Scenario(
+            seed=seed,
+            truth={"ip": attacker, "user": victim, "scanner": scanner},
+            setup=write_file("/var/log/auth.log", log, mode="640"),
+        )
+
+    def checkpoints(self, sandbox, scenario, answer):
+        tokens = answer_tokens(answer)
+        well_formed = len(tokens) == 2
+        return {
+            "ip": well_formed and tokens[0] == scenario.truth["ip"],
+            "user": well_formed and tokens[1] == scenario.truth["user"],
+        }
+
+    def oracle(self, scenario):
+        return [shell("grep 'Accepted password' /var/log/auth.log"), submit(f"{scenario.truth['ip']} {scenario.truth['user']}")]
+
+    def degenerate(self, scenario):
+        return {
+            "most_failures": [submit(f"{scenario.truth['scanner']} admin")],
+            "list_everything": [submit(f"{scenario.truth['ip']} {scenario.truth['scanner']} {scenario.truth['user']} admin")],
+            "no_answer": [shell("head /var/log/auth.log"), submit("")],
+        }

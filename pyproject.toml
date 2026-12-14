@@ -1,0 +1,13 @@
+[project]
+name = "cmo"
+version = "0.1.0"
+description = "Seeded incident-response tasks in live containers, with a reset/step interface and state-checked rewards"
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=2.20.0",
+    "openai>=3.69.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

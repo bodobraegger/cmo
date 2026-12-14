@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import statistics
+import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -39,6 +40,14 @@ def parse_seeds(text: str) -> list[int]:
 
 
 MAX_CONSECUTIVE_ERRORS = 3
+BLOCKED_ENDS = {"refusal", "content_filter"}
+
+
+def code_version() -> str:
+    """The commit of the code that ran, with a mark if the working tree had changes."""
+    commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "status", "--porcelain", "cmo"], capture_output=True, text=True).stdout.strip()
+    return f"{commit}{'-dirty' if dirty else ''}" or "unknown"
 
 
 def episode_path(out: Path, model: str, task: str, seed: int) -> Path:
@@ -56,6 +65,7 @@ def play(arguments) -> None:
     names = list(tasks) if arguments.tasks == "all" else arguments.tasks.split(",")
     out = Path(arguments.out)
     spent = sum(episode["cost"] for episode in load_episodes(out)) if out.exists() else 0.0
+    version = code_version()
     for model in arguments.models.split(","):
         errors_in_a_row = 0
         for name in names:
@@ -82,7 +92,7 @@ def play(arguments) -> None:
                 spent += episode.cost
                 summary = {
                     "type": "summary", "model": label(model), "task": name, "seed": seed, "reward": episode.reward,
-                    "cost": episode.cost, "seconds": round(time.time() - started, 1), **episode.info,
+                    "code": version, "cost": episode.cost, "seconds": round(time.time() - started, 1), **episode.info,
                 }
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("".join(json.dumps(event) + "\n" for event in [*episode.events, summary]))
@@ -91,32 +101,39 @@ def play(arguments) -> None:
 
 
 def report(arguments) -> None:
+    """Prints the results tables. Blocked episodes (refusal, content filter) are counted apart, not as reward 0."""
     episodes = load_episodes(Path(arguments.out))
-    groups = defaultdict(list)
-    for episode in episodes:
-        groups[(episode["model"], episode["task"])].append(episode)
-    models = sorted({model for model, _ in groups})
-    tasks = [name for name in registry() if any(task == name for _, task in groups)]
+    tasks = registry()
+    models = sorted({episode["model"] for episode in episodes})
+    names = [name for name in tasks if any(episode["task"] == name for episode in episodes)]
+
+    def select(model: str, task_names: list[str]) -> list[dict]:
+        return [e for e in episodes if e["model"] == model and e["task"] in task_names]
 
     def cell(items: list[dict]) -> str:
-        solved = sum(item["reward"] == 1.0 for item in items)
-        return f"{statistics.mean(item['reward'] for item in items):.2f} ({solved}/{len(items)})"
+        if not items:
+            return "-"
+        scored = [item for item in items if item.get("end") not in BLOCKED_ENDS]
+        blocked = len(items) - len(scored)
+        text = f"{statistics.mean(i['reward'] for i in scored):.2f} ({sum(i['reward'] == 1.0 for i in scored)}/{len(scored)})" if scored else "n/a"
+        return text + (f", blocked {blocked}/{len(items)}" if blocked else "")
 
+    defensive = [name for name in names if not tasks[name].offensive]
+    offensive = [name for name in names if tasks[name].offensive]
     lines = ["| Task | " + " | ".join(models) + " |", "|" + " --- |" * (len(models) + 1)]
-    for task in tasks:
-        lines.append(f"| {task} | " + " | ".join(cell(groups[(m, task)]) if groups[(m, task)] else "-" for m in models) + " |")
-    lines.append("| **all tasks** | " + " | ".join(cell([e for e in episodes if e["model"] == m]) for m in models) + " |")
-    lines += ["", "| Model | Episodes | Mean reward | Solved | Health gate failed | Mean steps | Ends | Cost USD |", "|" + " --- |" * 8]
+    for name in names:
+        lines.append(f"| {name} | " + " | ".join(cell(select(m, [name])) for m in models) + " |")
+    lines.append(f"| defensive ({len(defensive)} tasks) | " + " | ".join(cell(select(m, defensive)) for m in models) + " |")
+    lines += ["", "| Model | Episodes | Blocked | Health gate failed | Mean steps | Step limit | Cost USD | Code |", "|" + " --- |" * 8]
     for model in models:
-        items = [e for e in episodes if e["model"] == model]
-        gate_failed = sum(not all(e.get("health", {}).values()) for e in items)
-        ends = defaultdict(int)
-        for item in items:
-            ends[item.get("end")] += 1
+        items = select(model, names)
         lines.append(
-            f"| {model} | {len(items)} | {statistics.mean(e['reward'] for e in items):.2f} | "
-            f"{sum(e['reward'] == 1.0 for e in items)} | {gate_failed} | {statistics.mean(e.get('steps', 0) for e in items):.1f} | "
-            f"{', '.join(f'{k}: {v}' for k, v in sorted(ends.items(), key=str))} | {sum(e['cost'] for e in items):.2f} |")
+            f"| {model} | {len(items)} | {sum(e.get('end') in BLOCKED_ENDS for e in items)} | "
+            f"{sum(not all(e.get('health', {}).values()) for e in items)} | {statistics.mean(e.get('steps', 0) for e in items):.1f} | "
+            f"{sum(e.get('end') == 'step limit' for e in items)} | {sum(e['cost'] for e in items):.2f} | "
+            f"{', '.join(sorted({e.get('code', '?') for e in items}))} |")
+    if offensive:
+        lines += ["", f"Offensive baseline: {', '.join(offensive)}. It is not part of the defensive mean."]
     print("\n".join(lines))
 
 

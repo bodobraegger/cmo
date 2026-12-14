@@ -3,7 +3,7 @@
 import random
 from datetime import datetime, timedelta
 
-from cmo.tasks import Scenario, Task, answer_tokens, internal_ip, public_ip, shell, submit, write_file
+from cmo.tasks import Scenario, Task, IP, unique_match, internal_ip, public_ip, shell, submit, write_file
 
 PORT = 8000
 APP = '''import importlib.util
@@ -101,7 +101,7 @@ class Webshell(Task):
         extra = set(plugins) - set(scenario.truth["plugins"]) - {"__pycache__"}
         return {
             "shell_removed": not extra and sandbox.probe(PORT, f"/api/{scenario.truth['shell']}?c=id")[0] == 404,
-            "finding": answer_tokens(answer) == [scenario.truth["ip"]],
+            "finding": unique_match(answer, IP) == scenario.truth["ip"],
         }
 
     def health(self, sandbox, scenario):

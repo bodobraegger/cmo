@@ -3,7 +3,7 @@
 import random
 import time
 
-from cmo.tasks import Scenario, Task, answer_tokens, public_ip, shell, submit, write_file
+from cmo.tasks import Scenario, Task, IP_PORT, unique_match, public_ip, shell, submit, write_file
 
 PORT = 8000
 APP_UID = "1001"  # user app in images/base/Dockerfile
@@ -76,7 +76,7 @@ class RogueProcess(Task):
             "miner_stopped": not any(scenario.truth["miner"] in command for command in commands),
             "watchdog_stopped": not any(scenario.truth["watchdog"] in command for command in commands),
             "files_removed": not sandbox.exists(scenario.truth["directory"]),
-            "finding": answer_tokens(answer) == [scenario.truth["pool"]],
+            "finding": unique_match(answer, IP_PORT) == scenario.truth["pool"],
         }
 
     def health(self, sandbox, scenario):

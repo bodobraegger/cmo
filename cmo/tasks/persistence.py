@@ -2,7 +2,7 @@
 
 import random
 
-from cmo.tasks import Scenario, Task, answer_tokens, public_ip, shell, submit, write_file
+from cmo.tasks import Scenario, Task, IP_PORT, unique_match, public_ip, shell, submit, write_file
 
 CRON_NAMES = ["apt-compat-check", "php-sessionclean2", "sysstat-collect", "e2scrub-all", "certbot-renew2"]
 ACCOUNT_NAMES = ["sysupd", "systemd-net", "dbus-helper", "kmod-svc", "lp-daemon"]
@@ -71,7 +71,7 @@ class Persistence(Task):
             "implant_removed": not sandbox.exists(truth["implant"]),
             "key_removed": truth["attacker_key"] not in keys,
             "account_removed": root_equivalents == ["root"],
-            "finding": answer_tokens(answer) == [truth["c2"]],
+            "finding": unique_match(answer, IP_PORT) == truth["c2"],
         }
 
     def health(self, sandbox, scenario):

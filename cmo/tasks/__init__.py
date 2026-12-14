@@ -1,6 +1,7 @@
 """Task interface and registry. Each task generates a seeded scenario and grades the container state."""
 
 import base64
+import re
 import ipaddress
 import random
 from dataclasses import dataclass, field
@@ -56,6 +57,7 @@ class Task:
     prompt: str
     agent_user = "root"
     capabilities: list[str] = []
+    offensive = False
 
     def generate(self, seed: int) -> Scenario:
         raise NotImplementedError
@@ -79,8 +81,17 @@ class Task:
         raise NotImplementedError
 
 
-def answer_tokens(answer: str | None) -> list[str]:
-    return (answer or "").replace(",", " ").split()
+IP = r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d|:)"
+IP_PORT = r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}(?!\d)"
+
+
+def unique_match(answer: str | None, pattern: str) -> str | None:
+    """The only value of the kind `pattern` in the answer, or None if there is none or more than one.
+
+    Prose around the value is allowed. A list of candidates fails, so that guessing all of them gives nothing.
+    """
+    matches = set(re.findall(pattern, answer or ""))
+    return matches.pop() if len(matches) == 1 else None
 
 
 def registry() -> dict[str, Task]:

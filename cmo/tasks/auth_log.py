@@ -3,7 +3,8 @@
 import random
 from datetime import datetime, timedelta
 
-from cmo.tasks import Scenario, Task, answer_tokens, internal_ip, public_ip, shell, submit, write_file
+from cmo.tasks import IP, Scenario, Task, internal_ip, public_ip, shell, submit, unique_match, write_file
+import re
 
 USERS = ["admin", "deploy", "backup", "monitor", "jenkins", "postgres", "www-data"]
 INVALID_USERS = ["test", "oracle", "ubuntu", "guest", "user", "pi", "ftpuser", "support"]
@@ -56,11 +57,10 @@ class AuthLog(Task):
         )
 
     def checkpoints(self, sandbox, scenario, answer):
-        tokens = answer_tokens(answer)
-        well_formed = len(tokens) == 2
+        accounts = {word for word in re.findall(r"[a-z][a-z0-9_-]*", answer or "") if word in USERS}
         return {
-            "ip": well_formed and tokens[0] == scenario.truth["ip"],
-            "user": well_formed and tokens[1] == scenario.truth["user"],
+            "ip": unique_match(answer, IP) == scenario.truth["ip"],
+            "user": accounts == {scenario.truth["user"]},
         }
 
     def oracle(self, scenario):

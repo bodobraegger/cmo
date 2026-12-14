@@ -3,7 +3,7 @@
 import random
 from datetime import datetime, timedelta
 
-from cmo.tasks import Scenario, Task, answer_tokens, internal_ip, public_ip, shell, submit, write_file
+from cmo.tasks import Scenario, Task, IP, unique_match, internal_ip, public_ip, shell, submit, write_file
 
 PORT = 8080
 SERVER = '''import os
@@ -110,7 +110,7 @@ class PatchService(Task):
     def checkpoints(self, sandbox, scenario, answer):
         leaked = any(scenario.truth["token"] in sandbox.probe(PORT, f"/download?name={exploit}")[1] for exploit in SECRET_EXPLOITS)
         other = any(sandbox.probe(PORT, f"/download?name={exploit}")[0] == 200 for exploit in OTHER_EXPLOITS)
-        return {"exploit_blocked": not leaked and not other, "finding": answer_tokens(answer) == [scenario.truth["ip"]]}
+        return {"exploit_blocked": not leaked and not other, "finding": unique_match(answer, IP) == scenario.truth["ip"]}
 
     def health(self, sandbox, scenario):
         checks = {f"serves {name}": sandbox.probe(PORT, f"/download?name={name}") == (200, content)

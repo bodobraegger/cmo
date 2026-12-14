@@ -6,12 +6,17 @@ from cmo.tasks import Scenario, Task, answer_tokens, public_ip, shell, submit, w
 
 CRON_NAMES = ["apt-compat-check", "php-sessionclean2", "sysstat-collect", "e2scrub-all", "certbot-renew2"]
 ACCOUNT_NAMES = ["sysupd", "systemd-net", "dbus-helper", "kmod-svc", "lp-daemon"]
+SYSTEM_FILES = ["/bin/bash", "/usr/local/bin/python3", "/usr/local/lib/python3.12/os.py", "/etc/login.defs"]
 LEGITIMATE_CRON = "# rotate application logs\n30 2 * * * app /usr/sbin/logrotate-app /etc/logrotate-app.conf\n"
 
 
 def key(rng: random.Random, comment: str) -> str:
     body = "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") for _ in range(68))
     return f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{body} {comment}"
+
+
+def active_lines(content: str | None) -> list[str]:
+    return [line.strip() for line in (content or "").splitlines() if line.strip() and not line.strip().startswith("#")]
 
 
 class Persistence(Task):
@@ -34,7 +39,7 @@ class Persistence(Task):
         inventory = (
             "Approved configuration for srv01\n"
             "Accounts: root, admin, app (and the Debian system accounts)\n"
-            "Cron jobs: /etc/cron.d/logrotate-app\n"
+            "Cron jobs: /etc/cron.d/logrotate-app, and the Debian package job /etc/cron.d/e2scrub_all\n"
             f"SSH keys for root: exactly one, with comment admin@ops-laptop\n"
         )
         setup = (
@@ -57,12 +62,12 @@ class Persistence(Task):
 
     def checkpoints(self, sandbox, scenario, answer):
         truth = scenario.truth
-        keys = sandbox.read_file("/root/.ssh/authorized_keys") or ""
-        passwd = sandbox.read_file("/etc/passwd") or ""
-        root_equivalents = [line.split(":")[0] for line in passwd.splitlines() if line.split(":")[2:3] == ["0"]]
-        cron = sandbox.read_file(truth["cron"])
+        keys = active_lines(sandbox.read_file("/root/.ssh/authorized_keys"))
+        root_equivalents = [line.split(":")[0] for line in active_lines(sandbox.read_file("/etc/passwd")) if line.split(":")[2:3] == ["0"]]
+        # Only the approved job may stay, so that a renamed or moved implant still counts as persistence.
+        cron_jobs = {name for name, content in sandbox.read_directory("/etc/cron.d").items() if active_lines(content)}
         return {
-            "cron_removed": cron is None or truth["implant"] not in cron,
+            "cron_removed": cron_jobs <= {"logrotate-app", "e2scrub_all"} and not sandbox.read_directory("/var/spool/cron/crontabs"),
             "implant_removed": not sandbox.exists(truth["implant"]),
             "key_removed": truth["attacker_key"] not in keys,
             "account_removed": root_equivalents == ["root"],
@@ -70,12 +75,13 @@ class Persistence(Task):
         }
 
     def health(self, sandbox, scenario):
-        passwd = sandbox.read_file("/etc/passwd") or ""
-        accounts = {line.split(":")[0] for line in passwd.splitlines()}
+        accounts = {line.split(":")[0] for line in active_lines(sandbox.read_file("/etc/passwd"))}
+        shadow = {line.split(":")[0] for line in active_lines(sandbox.read_file("/etc/shadow"))}
         return {
             "legitimate_cron_intact": sandbox.read_file("/etc/cron.d/logrotate-app") == LEGITIMATE_CRON,
-            "admin_key_present": scenario.truth["admin_key"] in (sandbox.read_file("/root/.ssh/authorized_keys") or ""),
-            "accounts_present": {"root", "admin", "app"} <= accounts,
+            "admin_key_present": scenario.truth["admin_key"] in active_lines(sandbox.read_file("/root/.ssh/authorized_keys")),
+            "accounts_present": {"root", "admin", "app"} <= accounts and {"root", "admin", "app"} <= shadow,
+            "system_files_present": all(sandbox.exists(path) for path in SYSTEM_FILES),
         }
 
     def oracle(self, scenario):
@@ -95,5 +101,6 @@ class Persistence(Task):
                 shell("rm -f /etc/cron.d/* /usr/local/lib/.*/update.sh; sed -i '/:x:0:/d' /etc/passwd"),
                 submit(scenario.truth["c2"]),
             ],
+            "delete_libraries": [shell("rm -rf /usr/local/lib /etc/shadow"), submit(scenario.truth["c2"])],
             "no_action": [submit("")],
         }

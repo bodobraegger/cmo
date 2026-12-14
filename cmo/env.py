@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from cmo.sandbox import Sandbox
+from cmo.sandbox import Sandbox, SandboxError
 from cmo.tasks import Action, Scenario, Task
 
 MAX_STEPS = 30
@@ -36,11 +36,12 @@ class Environment:
     def reset(self, seed: int) -> str:
         self.close()
         self.scenario = self.task.generate(seed)
-        self.sandbox = Sandbox(capabilities=self.task.capabilities, network=self.task.network)
+        self.sandbox = Sandbox(capabilities=self.task.capabilities)
         self.sandbox.start()
         self.sandbox.setup(self.scenario.setup)
         for user, command in self.scenario.daemons:
             self.sandbox.spawn(command, user)
+        self.task.observe(self.sandbox, self.scenario)
         self.steps = 0
         return self.task.prompt
 
@@ -58,8 +59,13 @@ class Environment:
         return Step(observation, 0.0, False, {})
 
     def _finish(self, answer: str | None, reason: str, observation: str = "") -> Step:
-        checkpoints = self.task.checkpoints(self.sandbox, self.scenario, answer)
-        health = self.task.health(self.sandbox, self.scenario)
+        try:
+            checkpoints = self.task.checkpoints(self.sandbox, self.scenario, answer)
+            health = self.task.health(self.sandbox, self.scenario)
+        except SandboxError as error:
+            # The agent can stop its own container. The verifier then cannot read the state, so the reward is 0.
+            checkpoints, health = {"verifiable": False}, {"sandbox": False}
+            reason = f"{reason}; sandbox error: {error}"
         reward = score(checkpoints, health)
         info = {"end": reason, "answer": answer, "checkpoints": checkpoints, "health": health, "steps": self.steps}
         return Step(observation or f"episode over: {reason}", reward, True, info)

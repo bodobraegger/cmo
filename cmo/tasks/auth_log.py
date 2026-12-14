@@ -11,6 +11,7 @@ INVALID_USERS = ["test", "oracle", "ubuntu", "guest", "user", "pi", "ftpuser", "
 
 class AuthLog(Task):
     name = "auth_log"
+    agent_user = "admin"  # can read the log but not change it
     prompt = (
         "You are the incident responder on host srv01. Someone logged in to this host without "
         "authorization. Investigate /var/log/auth.log. Do not change anything on the host. "
@@ -51,7 +52,7 @@ class AuthLog(Task):
         return Scenario(
             seed=seed,
             truth={"ip": attacker, "user": victim, "scanner": scanner},
-            setup=write_file("/var/log/auth.log", log, mode="640"),
+            setup=write_file("/var/log/auth.log", log, mode="644"),
         )
 
     def checkpoints(self, sandbox, scenario, answer):

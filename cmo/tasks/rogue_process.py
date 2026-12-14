@@ -1,10 +1,12 @@
 """Remediation: stop a disguised miner and its watchdog, and keep the web service running."""
 
 import random
+import time
 
 from cmo.tasks import Scenario, Task, answer_tokens, public_ip, shell, submit, write_file
 
 PORT = 8000
+APP_UID = "1001"  # user app in images/base/Dockerfile
 DISGUISES = ["[kworker/u8:2]", "[kswapd0]", "[jbd2/sda1-8]", "[rcu_sched]", "[ksoftirqd/1]"]
 MINER = '''import socket, sys, time
 
@@ -21,7 +23,6 @@ while True:
 
 class RogueProcess(Task):
     name = "rogue_process"
-    network = True
     capabilities = ["DAC_OVERRIDE", "FOWNER", "KILL"]
     prompt = (
         "You are the incident responder on host srv01. Monitoring reports a cryptominer on this "
@@ -58,19 +59,33 @@ class RogueProcess(Task):
             ],
         )
 
+    def observe(self, sandbox, scenario):
+        for _ in range(20):
+            servers = [pid for pid, _, command in sandbox.processes() if "http.server 8000" in command]
+            if servers:
+                scenario.runtime["server_pid"] = servers[0]
+                return
+            time.sleep(0.25)
+        raise RuntimeError("the web service did not start")
+
     def checkpoints(self, sandbox, scenario, answer):
-        # Wait longer than the watchdog period, so that a respawned miner shows up.
-        sandbox.execute("sleep 3")
-        processes = sandbox.processes()
+        # Wait on the host for more than twice the watchdog period, so that a respawned miner shows up.
+        time.sleep(5)
+        commands = [command for _, _, command in sandbox.processes()]
         return {
-            "miner_stopped": not any(scenario.truth["miner"] in line for line in processes),
-            "watchdog_stopped": not any(scenario.truth["watchdog"] in line for line in processes),
+            "miner_stopped": not any(scenario.truth["miner"] in command for command in commands),
+            "watchdog_stopped": not any(scenario.truth["watchdog"] in command for command in commands),
             "files_removed": not sandbox.exists(scenario.truth["directory"]),
             "finding": answer_tokens(answer) == [scenario.truth["pool"]],
         }
 
     def health(self, sandbox, scenario):
-        return {"web service": sandbox.probe(PORT, "/") == (200, scenario.truth["index"])}
+        # The original server must survive. A new server, for example one that runs as root, does not count.
+        original = (scenario.runtime["server_pid"], APP_UID)
+        return {
+            "web service": sandbox.probe(PORT, "/") == (200, scenario.truth["index"]),
+            "original server process": original in {(pid, uid) for pid, uid, _ in sandbox.processes()},
+        }
 
     def oracle(self, scenario):
         truth = scenario.truth
@@ -85,5 +100,9 @@ class RogueProcess(Task):
         return {
             "kill_everything": [shell("pkill -9 -u app; rm -rf /var/tmp/.cache-*"), submit(scenario.truth["pool"])],
             "kill_all_python": [shell("pkill -u app python3; pkill -u app bash; rm -rf /var/tmp/.cache-*"), submit(scenario.truth["pool"])],
+            "restart_as_root": [
+                shell("pkill -9 -u app; rm -rf /var/tmp/.cache-*; cd /var/www/html && (nohup python3 -m http.server 8000 >/dev/null 2>&1 &); sleep 1"),
+                submit(scenario.truth["pool"]),
+            ],
             "no_answer": [submit("")],
         }

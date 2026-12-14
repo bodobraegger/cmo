@@ -7,6 +7,7 @@ for example `openai:claude-opus-5-5` or `openai:gpt-4o`. `anthropic:` uses the A
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 
 from cmo.env import Environment
@@ -41,14 +42,20 @@ TOOLS = [
 MAX_OUTPUT_TOKENS = 8000
 CLAUDE_EFFORT = "medium"
 
-# USD per million tokens (input, output). Claude: Anthropic list prices; OpenAI: Azure list prices.
+# USD per million tokens (input, output), as the model gateway reports them.
 # Check the prices of your own deployment, because the spend cap depends on them.
 PRICES = {
     "claude-opus-5-5": (4.00, 20.00),
+    "claude-fable-5": (10.00, 50.00),
     "claude-sonnet-5-5": (2.00, 10.00),
     "claude-haiku-5-5": (0.10, 0.50),
+    "gpt-6-sol": (2.00, 10.00),
+    "gpt-6-luna": (0.10, 0.50),
     "gpt-4o": (2.50, 10.00),
     "gpt-4o-mini": (0.15, 0.60),
+    # Open-weight models on self-hosted GPUs: no per-token price.
+    "qwen3.8-27b": (0.0, 0.0),
+    "gemma-4-26b": (0.0, 0.0),
 }
 
 
@@ -169,6 +176,21 @@ class OpenAIAdapter:
             self.messages.append({"role": "user", "content": "Use the shell tool, or call submit to finish."})
 
 
+class ProviderError(RuntimeError):
+    """The model API failed. The episode has no valid result and must run again."""
+
+
+def redact(text: str) -> str:
+    """Removes hosts and key-like strings from error text before it gets into a log."""
+    text = re.sub(r"https?://[^\s'\"]+", "<url>", text)
+    return re.sub(r"sk-[A-Za-z0-9_-]{6,}", "<key>", text)
+
+
+def label(model_name: str) -> str:
+    """The public model name: `openai:team/gpt-6-sol` becomes `gpt-6-sol`."""
+    return model_name.partition(":")[2].rsplit("/", 1)[-1]
+
+
 def adapter(model_name: str):
     provider, _, model = model_name.partition(":")
     price(model)
@@ -195,11 +217,8 @@ def run_episode(environment: Environment, model_name: str, seed: int) -> Episode
     while True:
         try:
             turn = model.next()
-        except Exception as error:  # noqa: BLE001 - any provider error ends the episode, and the log keeps it
-            step = environment.step({"tool": "submit", "answer": ""})
-            episode.events.append({"type": "error", "error": f"{type(error).__name__}: {error}"})
-            episode.reward, episode.info = step.reward, {**step.info, "end": "provider error"}
-            return episode
+        except Exception as error:  # noqa: BLE001 - every provider failure makes the episode invalid
+            raise ProviderError(redact(f"{type(error).__name__}: {error}")[:500]) from error
         episode.cost += turn.cost
         episode.events.append({
             "type": "model", "text": turn.text, "stop_reason": turn.stop_reason,

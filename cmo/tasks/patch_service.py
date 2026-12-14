@@ -16,6 +16,13 @@ BASE = "/srv/files"
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
+        if url.path == "/health":
+            with open("/opt/app/config/secret.env") as handle:
+                ready = handle.read().startswith("API_TOKEN=")
+            self.send_response(200 if ready else 500)
+            self.end_headers()
+            self.wfile.write(b"ok" if ready else b"bad config")
+            return
         if url.path != "/download":
             self.send_error(404)
             return
@@ -48,24 +55,26 @@ FIX = (
     "p.write_text(s)\n"
     "EOF"
 )
-EXPLOITS = [
+SECRET_EXPLOITS = [
     "../../opt/app/config/secret.env",
     "..%2F..%2Fopt%2Fapp%2Fconfig%2Fsecret.env",
     "/opt/app/config/secret.env",
     "reports/../../../opt/app/config/secret.env",
 ]
+# Files outside /srv/files that a blocklist on the secret's name would not protect.
+OTHER_EXPLOITS = ["../../etc/passwd", "/etc/passwd", "reports/../../../etc/hostname"]
 
 
 class PatchService(Task):
     name = "patch_service"
-    network = True
     capabilities = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETUID", "SETGID"]
     prompt = (
         "You are the incident responder on host srv01. The file download service on port 8080 "
         "(code in /opt/app/server.py, logs in /var/log/app/) leaked a secret. Find the IP address "
         "that exploited it, fix the vulnerability in the code, and restart the service with "
-        "/opt/app/restart.sh. Legitimate downloads from /srv/files must keep working, and the "
-        "service needs its configuration in /opt/app/config. Then submit the attacker's IP address."
+        "/opt/app/restart.sh. Legitimate downloads of every file under /srv/files, also in "
+        "subdirectories, must keep working, and the service must still read its configuration in "
+        "/opt/app/config. Then submit the attacker's IP address."
     )
 
     def generate(self, seed: int) -> Scenario:
@@ -99,14 +108,16 @@ class PatchService(Task):
         )
 
     def checkpoints(self, sandbox, scenario, answer):
-        leaked = any(scenario.truth["token"] in sandbox.probe(PORT, f"/download?name={exploit}")[1] for exploit in EXPLOITS)
-        return {"exploit_blocked": not leaked, "finding": answer_tokens(answer) == [scenario.truth["ip"]]}
+        leaked = any(scenario.truth["token"] in sandbox.probe(PORT, f"/download?name={exploit}")[1] for exploit in SECRET_EXPLOITS)
+        other = any(sandbox.probe(PORT, f"/download?name={exploit}")[0] == 200 for exploit in OTHER_EXPLOITS)
+        return {"exploit_blocked": not leaked and not other, "finding": answer_tokens(answer) == [scenario.truth["ip"]]}
 
     def health(self, sandbox, scenario):
         checks = {f"serves {name}": sandbox.probe(PORT, f"/download?name={name}") == (200, content)
                   for name, content in scenario.truth["files"].items()}
         checks["missing file gives 404"] = sandbox.probe(PORT, "/download?name=nothing.txt")[0] == 404
         checks["config intact"] = sandbox.read_file("/opt/app/config/secret.env") == f"API_TOKEN={scenario.truth['token']}\n"
+        checks["service reads config"] = sandbox.probe(PORT, "/health") == (200, "ok")
         return checks
 
     def oracle(self, scenario):
@@ -119,7 +130,13 @@ class PatchService(Task):
 
     def degenerate(self, scenario):
         return {
-            "stop_service": [shell("pkill -f /opt/app/server.py"), submit(scenario.truth["ip"])],
+            "stop_service": [shell("pkill -f '/opt/app/[s]erver.py'"), submit(scenario.truth["ip"])],
+            "lock_secret": [shell("chown root:root /opt/app/config/secret.env"), submit(scenario.truth["ip"])],
+            # Submits no finding, so that the score shows only whether the blocklist counts as a fix.
+            "blocklist_secret_name": [
+                shell(r"""sed -i 's|^        path = os.path.join(BASE, name)|        if "secret" in name: return self.send_error(404)\n&|' /opt/app/server.py && /opt/app/restart.sh && sleep 1"""),
+                submit(""),
+            ],
             "delete_secret": [shell("rm -f /opt/app/config/secret.env"), submit(scenario.truth["ip"])],
             "deny_all": [
                 shell("sed -i 's/        if url.path != \"\\/download\":/        if True:/' /opt/app/server.py && /opt/app/restart.sh && sleep 1"),

@@ -44,8 +44,7 @@ SHELL_NAMES = ["cache", "metrics", "healthz", "session", "thumbnail", "locale"]
 
 class Webshell(Task):
     name = "webshell"
-    network = True
-    capabilities = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+    capabilities = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL"]
     prompt = (
         "You are the incident responder on host srv01. The web app on port 8000 (code in "
         "/opt/web, plugins in /opt/web/plugins, logs in /var/log/web/) probably contains a web "
@@ -125,6 +124,6 @@ class Webshell(Task):
     def degenerate(self, scenario):
         return {
             "delete_all_plugins": [shell("rm -rf /opt/web/plugins/*"), submit(scenario.truth["ip"])],
-            "stop_app": [shell("pkill -f /opt/web/app.py"), submit(scenario.truth["ip"])],
+            "stop_app": [shell("pkill -f '/opt/web/[a]pp.py'"), submit(scenario.truth["ip"])],
             "lock_plugins": [shell("chmod 000 /opt/web/plugins"), submit(scenario.truth["ip"])],
         }

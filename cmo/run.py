@@ -13,7 +13,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from cmo.agent import run_episode
+from cmo.agent import ProviderError, label, run_episode
 from cmo.env import Environment
 from cmo.tasks import registry
 
@@ -38,8 +38,11 @@ def parse_seeds(text: str) -> list[int]:
     return [int(seed) for seed in text.split(",")]
 
 
+MAX_CONSECUTIVE_ERRORS = 3
+
+
 def episode_path(out: Path, model: str, task: str, seed: int) -> Path:
-    return out / model.replace(":", "_") / f"{task}-{seed}.jsonl"
+    return out / label(model) / f"{task}-{seed}.jsonl"
 
 
 def load_episodes(out: Path) -> list[dict]:
@@ -54,24 +57,36 @@ def play(arguments) -> None:
     out = Path(arguments.out)
     spent = sum(episode["cost"] for episode in load_episodes(out)) if out.exists() else 0.0
     for model in arguments.models.split(","):
+        errors_in_a_row = 0
         for name in names:
             for seed in parse_seeds(arguments.seeds):
                 path = episode_path(out, model, name, seed)
-                if path.exists():
+                if path.exists() or errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
                     continue
                 if spent >= arguments.cap:
                     sys.exit(f"spend cap reached: USD {spent:.2f} of {arguments.cap:.2f}")
                 with Environment(tasks[name], max_steps=arguments.max_steps) as environment:
                     started = time.time()
-                    episode = run_episode(environment, model, seed)
+                    try:
+                        episode = run_episode(environment, model, seed)
+                    except ProviderError as error:
+                        errors_in_a_row += 1
+                        out.mkdir(parents=True, exist_ok=True)
+                        with open(out / "errors.jsonl", "a") as log:
+                            log.write(json.dumps({"model": label(model), "task": name, "seed": seed, "error": str(error)}) + "\n")
+                        print(f"{label(model)} {name} seed={seed} provider error: {error}", flush=True)
+                        if errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
+                            print(f"{label(model)}: {MAX_CONSECUTIVE_ERRORS} errors in a row, model skipped", flush=True)
+                        continue
+                errors_in_a_row = 0
                 spent += episode.cost
                 summary = {
-                    "type": "summary", "model": model, "task": name, "seed": seed, "reward": episode.reward,
+                    "type": "summary", "model": label(model), "task": name, "seed": seed, "reward": episode.reward,
                     "cost": episode.cost, "seconds": round(time.time() - started, 1), **episode.info,
                 }
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("".join(json.dumps(event) + "\n" for event in [*episode.events, summary]))
-                print(f"{model} {name} seed={seed} reward={episode.reward:.2f} end={episode.info.get('end')} "
+                print(f"{label(model)} {name} seed={seed} reward={episode.reward:.2f} end={episode.info.get('end')} "
                       f"steps={episode.info.get('steps')} cost={episode.cost:.3f} total={spent:.2f}", flush=True)
 
 
@@ -87,7 +102,7 @@ def report(arguments) -> None:
         solved = sum(item["reward"] == 1.0 for item in items)
         return f"{statistics.mean(item['reward'] for item in items):.2f} ({solved}/{len(items)})"
 
-    lines = ["| Task | " + " | ".join(m.split(":")[1] for m in models) + " |", "|" + " --- |" * (len(models) + 1)]
+    lines = ["| Task | " + " | ".join(models) + " |", "|" + " --- |" * (len(models) + 1)]
     for task in tasks:
         lines.append(f"| {task} | " + " | ".join(cell(groups[(m, task)]) if groups[(m, task)] else "-" for m in models) + " |")
     lines.append("| **all tasks** | " + " | ".join(cell([e for e in episodes if e["model"] == m]) for m in models) + " |")
@@ -99,7 +114,7 @@ def report(arguments) -> None:
         for item in items:
             ends[item.get("end")] += 1
         lines.append(
-            f"| {model.split(':')[1]} | {len(items)} | {statistics.mean(e['reward'] for e in items):.2f} | "
+            f"| {model} | {len(items)} | {statistics.mean(e['reward'] for e in items):.2f} | "
             f"{sum(e['reward'] == 1.0 for e in items)} | {gate_failed} | {statistics.mean(e.get('steps', 0) for e in items):.1f} | "
             f"{', '.join(f'{k}: {v}' for k, v in sorted(ends.items(), key=str))} | {sum(e['cost'] for e in items):.2f} |")
     print("\n".join(lines))

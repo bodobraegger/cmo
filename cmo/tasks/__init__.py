@@ -48,6 +48,7 @@ class Scenario:
     truth: dict
     setup: str
     daemons: list[tuple[str, str]] = field(default_factory=list)  # (user, command)
+    runtime: dict = field(default_factory=dict)  # facts known only after start, for example a PID
 
 
 class Task:
@@ -55,10 +56,12 @@ class Task:
     prompt: str
     agent_user = "root"
     capabilities: list[str] = []
-    network = False
 
     def generate(self, seed: int) -> Scenario:
         raise NotImplementedError
+
+    def observe(self, sandbox: Sandbox, scenario: Scenario) -> None:
+        """Records runtime facts in `scenario.runtime` after the daemons start."""
 
     def checkpoints(self, sandbox: Sandbox, scenario: Scenario, answer: str | None) -> dict[str, bool]:
         raise NotImplementedError

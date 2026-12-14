@@ -3,4 +3,4 @@ __pycache__/
 *.pyc
 runs/*
 !runs/main/
-runs/*/errors.jsonl
+runs/main/errors.jsonl

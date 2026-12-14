@@ -72,15 +72,19 @@ class Environment:
 
     def _finish(self, answer: str | None, reason: str, observation: str = "") -> Step:
         info = {"end": reason, "answer": answer, "steps": self.steps}
+        error = None
         try:
-            if not self.sandbox.running():
-                raise SandboxError("the container stopped")
-            checkpoints = self.task.checkpoints(self.sandbox, self.scenario, answer)
-            health = self.task.health(self.sandbox, self.scenario)
-        except SandboxError as error:
+            if self.sandbox.running():
+                checkpoints = self.task.checkpoints(self.sandbox, self.scenario, answer)
+                health = self.task.health(self.sandbox, self.scenario)
+            else:
+                error = "the container stopped"
+        except SandboxError as exception:
+            error = str(exception)
+        if error is not None:
             # The agent can stop its own container. The verifier then cannot read the state, so the reward is 0.
             checkpoints, health = {"verifiable": False}, {"sandbox": False}
-            info["error"] = str(error)
+            info["error"] = error
         info |= {"checkpoints": checkpoints, "health": health}
         return Step(observation or f"episode over: {reason}", score(checkpoints, health), True, info)
 

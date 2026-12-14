@@ -132,7 +132,8 @@ is one event:
 - `summary` (always the last line): model, task, seed, reward, the code version (`git` commit, or
   `unknown` if git fails), cost, wall time in seconds and the fields of `info`. If the model refuses
   or the provider filters the output, `end` is `refusal` or `content_filter`, and `report` counts the
-  episode as blocked.
+  episode as blocked. A provider can also return a flagged prompt as an HTTP 400 response. The agent
+  counts this response as `content_filter`.
 
 The logs record full trajectories, so that later work can use them as training data. CMO does no
 training, and nobody has trained a model on these logs. Provider errors go to `<out>/errors.jsonl`,

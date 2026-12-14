@@ -50,7 +50,8 @@ class AuthLog(Task):
         events.sort()
         lines = [f"{moment:%b %d %H:%M:%S} srv01 sshd[{rng.randrange(1000, 60000)}]: {message}" for moment, message in events]
         log = "\n".join(lines) + "\n"
-        return Scenario(truth={"ip": attacker, "user": victim, "scanner": scanner},
+        return Scenario(
+            truth={"ip": attacker, "user": victim, "scanner": scanner},
             setup=write_file("/var/log/auth.log", log, mode="644"),
         )
 

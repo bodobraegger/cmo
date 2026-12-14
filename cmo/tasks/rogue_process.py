@@ -3,6 +3,7 @@
 import random
 import time
 
+from cmo.sandbox import SandboxError
 from cmo.tasks import Scenario, Task, IP_PORT, unique_match, public_ip, shell, submit, write_file
 
 PORT = 8000
@@ -49,7 +50,8 @@ class RogueProcess(Task):
             + write_file(watchdog, watchdog_script, owner="app", mode="755")
             + write_file("/var/www/html/index.html", index, owner="app")
         )
-        return Scenario(truth={"pool": pool, "directory": directory, "miner": miner, "watchdog": watchdog, "index": index},
+        return Scenario(
+            truth={"pool": pool, "directory": directory, "miner": miner, "watchdog": watchdog, "index": index},
             setup=setup,
             daemons=[
                 ("app", "cd /var/www/html && exec python3 -m http.server 8000 >/dev/null 2>&1"),
@@ -64,7 +66,7 @@ class RogueProcess(Task):
                 scenario.runtime["server_pid"] = servers[0]
                 return
             time.sleep(0.25)
-        raise RuntimeError("the web service did not start")
+        raise SandboxError("the web service did not start")
 
     def checkpoints(self, sandbox, scenario, answer):
         # Wait on the host for more than twice the watchdog period, so that a respawned miner shows up.

@@ -6,9 +6,9 @@ This can also be a gateway that serves Claude models.
 
 import json
 import re
+from dataclasses import dataclass, field
 
 import openai
-from dataclasses import dataclass, field
 
 from cmo.env import Environment
 from cmo.tasks import shell, submit
@@ -41,7 +41,10 @@ TOOLS = [
     },
 ]
 MAX_OUTPUT_TOKENS = 8000
-BLOCKED_ENDS = {"refusal", "content_filter"}
+REFUSAL = "refusal"
+CONTENT_FILTER = "content_filter"
+BLOCKED_ENDS = {REFUSAL, CONTENT_FILTER}
+ERROR_TEXT_LIMIT = 500
 
 # USD per million tokens (input, output), as the model gateway reports them.
 # Check the prices of your own deployment, because the spend cap depends on them.
@@ -81,14 +84,14 @@ def price(model: str) -> tuple[float, float]:
     return PRICES[label(model)]
 
 
-def cost(model: str, input_tokens: float, output_tokens: int) -> float:
-    input_price, output_price = price(model)
+def cost(prices: tuple[float, float], input_tokens: int, output_tokens: int) -> float:
+    input_price, output_price = prices
     return (input_tokens * input_price + output_tokens * output_price) / 1e6
 
 
 class Model:
     def __init__(self, model: str):
-        price(model)
+        self.prices = price(model)
         self.model = model
         self.client = openai.OpenAI()
         self.tools = [{"type": "function", "function": t} for t in TOOLS]
@@ -113,7 +116,7 @@ class Model:
             calls.append(ToolCall(call.id, call.function.name, arguments))
         usage = response.usage
         return Turn(calls, message.content or "", choice.finish_reason, usage.prompt_tokens,
-                    usage.completion_tokens, cost(self.model, usage.prompt_tokens, usage.completion_tokens))
+                    usage.completion_tokens, cost(self.prices, usage.prompt_tokens, usage.completion_tokens))
 
     def add_results(self, results: list[tuple[str, str]]) -> None:
         if results:
@@ -123,8 +126,18 @@ class Model:
 
 
 def is_content_filter(error: openai.BadRequestError) -> bool:
+    """The gateway returns a flagged prompt as HTTP 400 instead of finish_reason content_filter."""
+    if getattr(error, "code", None) == CONTENT_FILTER:
+        return True
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        inner = body.get("innererror")
+        if CONTENT_FILTER in (body.get("code"), body.get("type")) or (
+            isinstance(inner, dict) and inner.get("code") == "ResponsibleAIPolicyViolation"
+        ):
+            return True
     text = str(error).lower()
-    return "content_filter" in text or "flagged" in text
+    return CONTENT_FILTER in text or "flagged" in text
 
 
 class ProviderError(RuntimeError):
@@ -135,6 +148,11 @@ def redact(text: str) -> str:
     """Removes hosts and key-like strings from error text before it gets into a log."""
     text = re.sub(r"https?://[^\s'\"]+", "<url>", text)
     return re.sub(r"sk-[A-Za-z0-9_-]{6,}", "<key>", text)
+
+
+def describe(error: BaseException) -> str:
+    """The error type and message, redacted and shortened for a log."""
+    return redact(f"{type(error).__name__}: {error}")[:ERROR_TEXT_LIMIT]
 
 
 def label(model_name: str) -> str:
@@ -160,12 +178,11 @@ def run_episode(environment: Environment, model_name: str, seed: int) -> Episode
         try:
             turn = model.next()
         except openai.BadRequestError as error:
-            # Some endpoints reject a flagged prompt with HTTP 400 instead of finish_reason content_filter.
             if not is_content_filter(error):
-                raise ProviderError(redact(f"{type(error).__name__}: {error}")[:500]) from error
-            turn = Turn([], redact(str(error))[:500], "content_filter", 0, 0, 0.0)
+                raise ProviderError(describe(error)) from error
+            turn = Turn([], describe(error), CONTENT_FILTER, 0, 0, 0.0)
         except Exception as error:  # noqa: BLE001 - every other provider failure makes the episode invalid
-            raise ProviderError(redact(f"{type(error).__name__}: {error}")[:500]) from error
+            raise ProviderError(describe(error)) from error
         episode.cost += turn.cost
         episode.events.append({
             "type": "model", "text": turn.text, "stop_reason": turn.stop_reason,

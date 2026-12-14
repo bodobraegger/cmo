@@ -14,7 +14,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from cmo.agent import BLOCKED_ENDS, ProviderError, label, redact, run_episode
+from cmo.agent import BLOCKED_ENDS, ProviderError, describe, label, price, run_episode
 from cmo.env import MAX_STEPS, STEP_LIMIT, Environment
 from cmo.sandbox import SandboxError
 from cmo.tasks import Task, registry
@@ -73,6 +73,11 @@ def play(arguments) -> None:
     labels = [label(model) for model in models]
     if len(set(labels)) != len(labels):
         sys.exit(f"two models in --models have the same name after the last '/': {', '.join(labels)}")
+    for model in models:
+        try:
+            price(model)
+        except ValueError as error:
+            sys.exit(str(error))
     load_env_file(Path(arguments.env_file))
     tasks = registry()
     names = list(tasks) if arguments.tasks == "all" else arguments.tasks.split(",")
@@ -105,9 +110,10 @@ def play_model(arguments, model: str, model_label: str, runs: list[tuple[Task, i
                 if errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
                     print(f"{model_label}: {MAX_CONSECUTIVE_ERRORS} errors in a row, model skipped", flush=True)
                 continue
-            except (SandboxError, RuntimeError) as error:
-                # The container or a task daemon did not start. This does not count toward the provider error limit.
-                message = redact(f"{type(error).__name__}: {error}")[:500]
+            except (SandboxError, subprocess.TimeoutExpired) as error:
+                # Docker failed, for example the container or a task daemon did not start.
+                # This does not count toward the provider error limit.
+                message = describe(error)
                 log_error(out, {**context, "kind": "infrastructure", "error": message})
                 print(f"{model_label} {task.name} seed={seed} infrastructure error: {message}", flush=True)
                 continue
@@ -124,7 +130,7 @@ def play_model(arguments, model: str, model_label: str, runs: list[tuple[Task, i
     return spent
 
 
-def row(*cells) -> str:
+def table_row(*cells) -> str:
     return "| " + " | ".join(str(cell) for cell in cells) + " |"
 
 
@@ -148,18 +154,18 @@ def report(arguments) -> None:
 
     defensive = [name for name in names if not tasks[name].offensive]
     offensive = [name for name in names if tasks[name].offensive]
-    lines = [row("Task", *models), row(*["---"] * (len(models) + 1))]
+    lines = [table_row("Task", *models), table_row(*["---"] * (len(models) + 1))]
     for name in names:
-        lines.append(row(name, *(cell(select(m, [name])) for m in models)))
-    lines.append(row(f"defensive ({len(defensive)} tasks)", *(cell(select(m, defensive)) for m in models)))
+        lines.append(table_row(name, *(cell(select(m, [name])) for m in models)))
+    lines.append(table_row(f"defensive ({len(defensive)} tasks)", *(cell(select(m, defensive)) for m in models)))
     header = ["Model", "Episodes", "Blocked", "Health gate failed", "Mean steps", "Step limit", "Cost USD", "Code"]
-    lines += ["", row(*header), row(*["---"] * len(header))]
+    lines += ["", table_row(*header), table_row(*["---"] * len(header))]
     for model in models:
         items = select(model, names)
-        lines.append(row(
+        lines.append(table_row(
             model, len(items), sum(e.get("end") in BLOCKED_ENDS for e in items),
             sum(not all(e.get("health", {}).values()) for e in items), f"{statistics.mean(e.get('steps', 0) for e in items):.1f}",
-            sum(e.get("end") == STEP_LIMIT for e in items), f"{sum(e['cost'] for e in items):.2f}",
+            sum((e.get("end") or "").startswith(STEP_LIMIT) for e in items), f"{sum(e['cost'] for e in items):.2f}",
             ", ".join(sorted({e.get("code", "?") for e in items})),
         ))
     if offensive:

@@ -100,7 +100,8 @@ class PatchService(Task):
             + write_file("/var/log/app/access.log", "\n".join(log) + "\n", owner="app")
             + "".join(write_file(f"/srv/files/{name}", content, owner="app") for name, content in files.items())
         )
-        return Scenario(truth={"ip": attacker, "token": token, "files": files},
+        return Scenario(
+            truth={"ip": attacker, "token": token, "files": files},
             setup=setup,
             daemons=[("app", "python3 /opt/app/server.py >>/var/log/app/server.log 2>&1")],
         )

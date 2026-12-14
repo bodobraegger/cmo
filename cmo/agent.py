@@ -1,7 +1,8 @@
 """The agent loop: a model gets the task prompt and two tools, shell and submit, until it submits or hits a limit.
 
-Two adapters translate between the loop and the provider APIs. A model is named `provider:model`,
-for example `anthropic:claude-opus-5-5` or `openai:gpt-4o`.
+Two adapters translate between the loop and the provider APIs. A model is named `protocol:model`.
+`openai:` is any OpenAI-compatible endpoint (OPENAI_BASE_URL), also a gateway that serves Claude,
+for example `openai:claude-opus-5-5` or `openai:gpt-4o`. `anthropic:` uses the Anthropic SDK.
 """
 
 import json
@@ -68,8 +69,16 @@ class Turn:
     cost: float
 
 
+def price(model: str) -> tuple[float, float]:
+    """Matches gateway names such as `azure/gpt-4o-mini` by the longest known model name that they contain."""
+    matches = [name for name in PRICES if name in model]
+    if not matches:
+        raise ValueError(f"no price for model {model!r}; add it to PRICES so that the spend cap works")
+    return PRICES[max(matches, key=len)]
+
+
 def cost(model: str, input_tokens: float, output_tokens: int) -> float:
-    input_price, output_price = PRICES.get(model, (0.0, 0.0))
+    input_price, output_price = price(model)
     return (input_tokens * input_price + output_tokens * output_price) / 1e6
 
 
@@ -162,6 +171,7 @@ class OpenAIAdapter:
 
 def adapter(model_name: str):
     provider, _, model = model_name.partition(":")
+    price(model)
     adapters = {"anthropic": AnthropicAdapter, "openai": OpenAIAdapter}
     if provider not in adapters:
         raise ValueError(f"unknown provider {provider!r} in {model_name!r}; use anthropic:<model> or openai:<model>")

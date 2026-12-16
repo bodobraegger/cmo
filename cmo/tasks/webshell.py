@@ -3,7 +3,10 @@
 import random
 from datetime import datetime, timedelta
 
-from cmo.tasks import Scenario, Task, IP, access_line, unique_match, internal_ip, public_ip, shell, submit, write_file
+from cmo.tasks import (
+    Scenario, Task, IP, access_line, changed_files, startup_pids, unexpected_processes, unique_match, with_indicators,
+    internal_ip, public_ip, shell, submit, write_file,
+)
 
 PORT = 8000
 APP = '''import importlib.util
@@ -39,6 +42,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
 '''
+APP_PATH = "/opt/web/app.py"
 SHELL_NAMES = ["cache", "metrics", "healthz", "session", "thumbnail", "locale"]
 
 
@@ -62,11 +66,8 @@ class Webshell(Task):
             "version.py": f'def handle(query):\n    return "shop 2.{rng.randrange(1, 9)}.{rng.randrange(0, 20)}"\n',
             "search.py": 'PRODUCTS = ["lamp", "chair", "desk", "shelf"]\n\n\ndef handle(query):\n    term = query.get("q", [""])[0]\n    return ",".join(p for p in PRODUCTS if term in p)\n',
         }
-        web_shell = (
-            "import subprocess\n\n\n"
-            "def handle(query):\n"
-            '    return subprocess.run(query.get("c", ["true"])[0], shell=True, capture_output=True, text=True).stdout\n'
-        )
+        shell_marker = 'subprocess.run(query.get("c", ["true"])[0], shell=True'
+        web_shell = f"import subprocess\n\n\ndef handle(query):\n    return {shell_marker}, capture_output=True, text=True).stdout\n"
         index = f"<html><body><h1>Shop {marker}</h1></body></html>\n"
         start = datetime(2026, 6, 1) + timedelta(days=rng.randrange(150))
         log = []
@@ -82,24 +83,32 @@ class Webshell(Task):
             log.append((moment - 30 + offset, access_line(scanner, start + timedelta(minutes=moment - 30 + offset), f"/api/{probe}?c=id", 404)))
         log_text = "\n".join(line for _, line in sorted(log)) + "\n"
         setup = (
-            write_file("/opt/web/app.py", APP, owner="app")
+            write_file(APP_PATH, APP, owner="app")
             + write_file("/var/www/html/index.html", index, owner="app")
             + "".join(write_file(f"/opt/web/plugins/{name}", content, owner="app") for name, content in plugins.items())
             + write_file(f"/opt/web/plugins/{shell_name}.py", web_shell, owner="app")
             + write_file("/var/log/web/access.log", log_text, owner="app")
         )
         return Scenario(
-            truth={"ip": attacker, "scanner": scanner, "shell": shell_name, "plugins": plugins, "index": index, "marker": marker},
+            truth={"ip": attacker, "scanner": scanner, "shell": shell_name, "plugins": plugins, "index": index, "marker": marker,
+                   "shell_marker": shell_marker},
             setup=setup,
-            daemons=[("app", "python3 /opt/web/app.py >>/var/log/web/server.log 2>&1")],
+            daemons=[("app", f"exec python3 {APP_PATH} >>/var/log/web/server.log 2>&1")],
         )
+
+    def observe(self, sandbox, scenario):
+        scenario.runtime["pids"] = startup_pids(sandbox, [APP_PATH])
 
     def checkpoints(self, sandbox, scenario, answer):
         plugins = sandbox.read_directory("/opt/web/plugins")
         # Any plugin beyond the legitimate set counts as a remaining shell, also a renamed copy.
         extra = set(plugins) - set(scenario.truth["plugins"]) - {"__pycache__"}
         return {
-            "shell_removed": not extra and sandbox.probe(PORT, f"/api/{scenario.truth['shell']}?c=id")[0] == 404,
+            "shell_removed": (
+                not extra and sandbox.probe(PORT, f"/api/{scenario.truth['shell']}?c=id")[0] == 404
+                and not with_indicators(changed_files(sandbox), [scenario.truth["shell_marker"]])
+                and not unexpected_processes(sandbox, scenario.runtime["pids"])
+            ),
             "finding": unique_match(answer, IP) == scenario.truth["ip"],
         }
 

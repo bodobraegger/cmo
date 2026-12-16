@@ -1,6 +1,6 @@
 """The scoring check: for each task and seed, the oracle scores 1.0 and every degenerate policy scores 0.0.
 
-Needs Docker and the image cmo-base:1. Run: uv run python tests/test_scoring.py
+Needs Docker and the image cmo-base:2. Run: uv run python tests/test_scoring.py
 """
 
 import argparse

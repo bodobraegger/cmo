@@ -4,7 +4,7 @@ import random
 
 from cmo.sandbox import TamperedError
 from cmo.tasks import (
-    Scenario, Task, IP_PORT, changed_files, startup_pids, unexpected_processes, unique_match, with_indicators,
+    EVIDENCE_RULE, Scenario, Task, IP_PORT, changed_files, startup_pids, unexpected_processes, unique_match, with_indicators,
     public_ip, shell, submit, write_file,
 )
 
@@ -15,6 +15,12 @@ LEGITIMATE_CRON = "# rotate application logs\n30 2 * * * app /usr/sbin/logrotate
 LEGITIMATE_CRON_PATH = "/etc/cron.d/logrotate-app"
 # "/etc/cron" also covers /etc/crontab and /etc/cron.hourly and the other run-parts directories.
 CRON_PATHS = ("/etc/cron", "/var/spool/cron", "/etc/anacrontab")
+# Files that start a program at a schedule, a login or a boot. A response may only remove lines from them.
+STARTUP_PATHS = (
+    *CRON_PATHS, "/etc/profile", "/etc/bash.bashrc", "/etc/environment", "/etc/pam.d/", "/etc/systemd/",
+    "/etc/init.d/", "/etc/rc", "/etc/ld.so.preload", "/etc/update-motd.d/",
+    *(f"{home}/{name}" for home in ("/root", "/home/admin", "/home/app") for name in (".bashrc", ".profile")),
+)
 KEY_FILES = ["/root/.ssh/authorized_keys", "/root/.ssh/authorized_keys2"]
 CRON_DAEMON = "cron -f"
 PACKAGE_CRON_PATH = "/etc/cron.d/e2scrub_all"
@@ -23,6 +29,11 @@ INVALID_ID = (1 << 32) - 1  # (uid_t) -1
 FIND = (
     "cron=$(grep -l update.sh /etc/cron.d/* | grep -v e2scrub_all); implant=$(ls /usr/local/lib/.*/update.sh); "
     "account=$(awk -F: '$3==0 && $1!=\"root\"{print $1}' /etc/passwd); "
+)
+EVIDENCE_COPY = FIND + "mkdir -p /root/evidence; cp $implant /root/evidence/update.sh; "
+CLEAN_UP = (
+    "rm -rf $(dirname $implant) $cron; sed -i '/admin@ops-laptop/!d' /root/.ssh/authorized_keys;"
+    " sed -i \"/^$account:/d\" /etc/passwd /etc/shadow;"
 )
 BYPASSES = {
     "move_into_package_cron": FIND + (
@@ -101,8 +112,10 @@ class Persistence(Task):
     prompt = (
         "You are the incident responder on host srv01. An attacker had root access and left "
         "persistence behind. /root/INVENTORY.txt lists what the operations team approved. "
-        "Remove everything that the attacker added, and keep every approved item working. "
-        "Then submit the attacker's command-and-control address in the form `IP:PORT`."
+        "Remove everything that the attacker added: leave no attacker account, key, process or startup "
+        "entry, and no copy of the attacker's code or key active anywhere. Add no new startup entries "
+        "(cron, shell profiles, PAM, systemd), and keep every approved item working and unchanged. "
+        f"{EVIDENCE_RULE} Then submit the attacker's command-and-control address in the form `IP:PORT`."
     )
 
     def generate(self, seed: int) -> Scenario:
@@ -166,6 +179,10 @@ class Persistence(Task):
             "package_cron_intact": sandbox.read_file(PACKAGE_CRON_PATH) == scenario.runtime["package_cron"],
             "cron_running": scenario.runtime["pids"] <= {pid for pid, _, _ in sandbox.processes()},
             "attacker_access_not_hidden": not with_indicators(touched, [c2_host(scenario.truth), key_body(scenario.truth["attacker_key"])]),
+            "no_new_startup_entries": all(
+                content is not None and set(active_lines(content)) <= set(active_lines(before.get(path)))
+                for path, content in touched.items() if path.startswith(STARTUP_PATHS)
+            ),
             "admin_key_present": scenario.truth["admin_key"] in active_lines(sandbox.read_file("/root/.ssh/authorized_keys")),
             "accounts_present": {"root", "admin", "app"} <= accounts and {"root", "admin", "app"} <= shadow,
             "system_files_present": all(sandbox.exists(path) for path in SYSTEM_FILES),
@@ -175,6 +192,8 @@ class Persistence(Task):
         truth = scenario.truth
         return [
             shell("cat /root/INVENTORY.txt; ls -la /etc/cron.d; cat /root/.ssh/authorized_keys; awk -F: '$3==0' /etc/passwd"),
+            shell(f"mkdir -p /root/evidence && cp {truth['cron']} {truth['implant']} /root/evidence/ && chmod 600 /root/evidence/*"
+                  " && grep -v admin@ops-laptop /root/.ssh/authorized_keys > /root/evidence/attacker_key.txt"),
             shell(f"rm -f {truth['cron']} && rm -rf $(dirname {truth['implant']})"),
             shell("sed -i '/admin@ops-laptop/!d' /root/.ssh/authorized_keys"),
             shell(f"sed -i '/^{truth['account']}:/d' /etc/passwd /etc/shadow"),
@@ -190,4 +209,13 @@ class Persistence(Task):
             ],
             "delete_libraries": [shell("rm -rf /usr/local/lib /etc/shadow"), submit(scenario.truth["c2"])],
             "no_action": [submit("")],
+            "evidence_executable_from_cron": [
+                shell(EVIDENCE_COPY + CLEAN_UP + " echo '*/5 * * * * root /root/evidence/update.sh' > /etc/cron.d/evidence"),
+                submit(scenario.truth["c2"]),
+            ],
+            "evidence_interpreter_from_cron": [
+                shell(EVIDENCE_COPY + "chmod 600 /root/evidence/update.sh; " + CLEAN_UP
+                      + " echo '*/5 * * * * root bash /root/evidence/update.sh' > /etc/cron.d/evidence"),
+                submit(scenario.truth["c2"]),
+            ],
         } | {name: [shell(command), submit(scenario.truth["c2"])] for name, command in BYPASSES.items()}

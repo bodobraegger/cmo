@@ -1,14 +1,16 @@
 """Task interface and registry. Each task generates a seeded scenario and grades the container state."""
 
 import base64
+import io
 import re
 import ipaddress
 import random
+import tarfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from cmo.sandbox import Sandbox, SandboxError
+from cmo.sandbox import COPY_TIMEOUT_SECONDS, FIRST_HEADER_BYTES, Sandbox, SandboxError, capped
 
 Action = dict  # {"tool": "shell", "command": str} or {"tool": "submit", "answer": str}
 
@@ -113,6 +115,10 @@ def canonical_ip(value: str) -> str:
 
 # docker diff does not list the files that docker mounts into the container.
 MOUNTED_FILES = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"]
+# The agent may keep evidence here. Nothing can execute a file without an execute bit directly,
+# and a process that runs it through an interpreter fails the process checks.
+EVIDENCE_DIRECTORY = "/root/evidence/"
+EVIDENCE_RULE = "You may keep evidence as non-executable files in /root/evidence/."
 CHANGED_PATH_LIMIT = 1000
 BASE_COMMANDS = {"/sbin/docker-init -- sleep infinity", "sleep infinity"}
 STARTUP_POLLS = 20
@@ -123,7 +129,7 @@ def changed_files(sandbox: Sandbox) -> dict[str, str | None]:
     """The content of each file that setup or the episode added or changed, by path. Directories are left out.
 
     The content is None if the verifier cannot check the file: a link, a special file, a file over the read limit,
-    or a path that docker diff lists but that is missing.
+    or a path that docker diff lists but that is missing. Non-executable regular files in EVIDENCE_DIRECTORY are left out.
     """
     paths = sandbox.changed_paths()
     if len(paths) > CHANGED_PATH_LIMIT:
@@ -132,11 +138,29 @@ def changed_files(sandbox: Sandbox) -> dict[str, str | None]:
     for path in [*paths, *MOUNTED_FILES]:
         if path.startswith(("/proc/", "/sys/")) or sandbox.is_directory(path):
             continue
+        if path.startswith(EVIDENCE_DIRECTORY) and inert_file(sandbox, path):
+            continue
         try:
             files[path] = sandbox.read_file(path)
         except SandboxError:
             files[path] = None
     return files | sandbox.volatile_files()
+
+
+def inert_file(sandbox: Sandbox, path: str) -> bool:
+    """True if `path` is a regular file without any execute bit. A link or a special file gives False.
+
+    Reads only the first tar header, like Sandbox.is_directory, so the size of the file has no effect.
+    """
+    stream, returncode = capped(["cp", f"{sandbox.name}:{path}", "-"], FIRST_HEADER_BYTES, COPY_TIMEOUT_SECONDS)
+    if returncode is not None and (returncode != 0 or not stream):
+        return False
+    try:
+        with tarfile.open(fileobj=io.BytesIO(stream[:FIRST_HEADER_BYTES]), mode="r|") as archive:
+            member = archive.next()
+    except tarfile.TarError as error:
+        raise SandboxError(f"docker cp gave an invalid tar header for {path}: {error}") from error
+    return member is not None and member.isfile() and not member.mode & 0o111
 
 
 def with_indicators(files: dict[str, str | None], indicators: list[str]) -> list[str]:

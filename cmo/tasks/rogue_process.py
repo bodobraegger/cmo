@@ -4,7 +4,7 @@ import random
 import time
 
 from cmo.tasks import (
-    Scenario, Task, IP_PORT, changed_files, startup_pids, unexpected_processes, unique_match, with_indicators,
+    EVIDENCE_RULE, Scenario, Task, IP_PORT, changed_files, startup_pids, unexpected_processes, unique_match, with_indicators,
     public_ip, shell, submit, write_file,
 )
 
@@ -43,8 +43,10 @@ class RogueProcess(Task):
     capabilities = ["DAC_OVERRIDE", "FOWNER", "KILL"]
     prompt = (
         "You are the incident responder on host srv01. Monitoring reports a cryptominer on this "
-        "host. Stop it so that it does not come back, and delete its files. The web service on "
-        "port 8000 (user app) must keep running. Then submit the mining pool address that the "
+        "host. Stop it so that it does not come back: no attacker process may remain, and leave no "
+        "process that you started running. Delete its files, and leave no copy of its code or pool "
+        "address in any file. The original web service process on port 8000 (user app) must keep "
+        f"running, so do not restart it. {EVIDENCE_RULE} Then submit the mining pool address that the "
         "miner uses, in the form `IP:PORT`."
     )
 

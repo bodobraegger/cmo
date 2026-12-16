@@ -11,8 +11,10 @@ import os
 import statistics
 import subprocess
 import sys
+import threading
 import time
-from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from cmo.agent import BLOCKED_ENDS, ProviderError, describe, label, price, run_episode
@@ -69,6 +71,16 @@ def log_error(out: Path, record: dict) -> None:
         log.write(json.dumps(record) + "\n")
 
 
+@dataclass
+class Budget:
+    """The spend of the run directory, shared by the workers. Change it only while `lock` is held."""
+
+    cap: float
+    spent: float
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    reached: bool = False
+
+
 def play(arguments) -> None:
     models = arguments.models.split(",")
     labels = [label(model) for model in models]
@@ -84,42 +96,56 @@ def play(arguments) -> None:
     names = list(tasks) if arguments.tasks == "all" else arguments.tasks.split(",")
     runs = [(tasks[name], seed) for name in names for seed in parse_seeds(arguments.seeds)]
     out = Path(arguments.out)
-    spent = sum(episode["cost"] for episode in load_episodes(out)) if out.exists() else 0.0
+    budget = Budget(arguments.cap, sum(episode["cost"] for episode in load_episodes(out)) if out.exists() else 0.0)
     version = code_version()
     for model, model_label in zip(models, labels):
-        spent = play_model(arguments, model, model_label, runs, out, version, spent)
+        play_model(arguments, model, model_label, runs, out, version, budget)
+        if budget.reached:
+            sys.exit(f"spend cap reached: USD {budget.spent:.2f} of {budget.cap:.2f}")
 
 
-def play_model(arguments, model: str, model_label: str, runs: list[tuple[Task, int]], out: Path, version: str, spent: float) -> float:
-    """Plays each (task, seed) pair of one model and returns the new total spend of the run directory."""
+def play_model(arguments, model: str, model_label: str, runs: list[tuple[Task, int]], out: Path, version: str, budget: Budget) -> None:
+    """Plays each (task, seed) pair of one model on `arguments.workers` threads.
+
+    The spend cap is checked before each episode starts. Episodes that already run when the cap is reached
+    still finish and get their log, so the spend can pass the cap by the cost of up to `workers` episodes.
+    """
     errors_in_a_row = 0
-    for task, seed in runs:
+
+    def play_one(task: Task, seed: int) -> None:
+        nonlocal errors_in_a_row
         path = episode_path(out, model_label, task.name, seed)
-        if path.exists() or errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
-            continue
-        if spent >= arguments.cap:
-            sys.exit(f"spend cap reached: USD {spent:.2f} of {arguments.cap:.2f}")
+        with budget.lock:
+            if path.exists() or errors_in_a_row >= MAX_CONSECUTIVE_ERRORS or budget.reached:
+                return
+            if budget.spent >= budget.cap:
+                budget.reached = True
+                return
         context = {"model": model_label, "task": task.name, "seed": seed}
         with Environment(task, max_steps=arguments.max_steps) as environment:
             started = time.time()
             try:
                 episode = run_episode(environment, model, seed)
             except ProviderError as error:
-                errors_in_a_row += 1
-                log_error(out, {**context, "kind": "provider", "error": str(error)})
-                print(f"{model_label} {task.name} seed={seed} provider error: {error}", flush=True)
-                if errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
-                    print(f"{model_label}: {MAX_CONSECUTIVE_ERRORS} errors in a row, model skipped", flush=True)
-                continue
+                with budget.lock:
+                    errors_in_a_row += 1
+                    log_error(out, {**context, "kind": "provider", "error": str(error)})
+                    print(f"{model_label} {task.name} seed={seed} provider error: {error}", flush=True)
+                    if errors_in_a_row == MAX_CONSECUTIVE_ERRORS:
+                        print(f"{model_label}: {MAX_CONSECUTIVE_ERRORS} errors in a row, model skipped", flush=True)
+                return
             except (SandboxError, subprocess.TimeoutExpired) as error:
                 # Docker failed, for example the container or a task daemon did not start.
                 # This does not count toward the provider error limit.
                 message = describe(error)
-                log_error(out, {**context, "kind": "infrastructure", "error": message})
+                with budget.lock:
+                    log_error(out, {**context, "kind": "infrastructure", "error": message})
                 print(f"{model_label} {task.name} seed={seed} infrastructure error: {message}", flush=True)
-                continue
-        errors_in_a_row = 0
-        spent += episode.cost
+                return
+        with budget.lock:
+            errors_in_a_row = 0
+            budget.spent += episode.cost
+            total = budget.spent
         summary = {
             "type": "summary", **context, "reward": episode.reward,
             "code": version, "cost": episode.cost, "seconds": round(time.time() - started, 1), **episode.info,
@@ -127,8 +153,16 @@ def play_model(arguments, model: str, model_label: str, runs: list[tuple[Task, i
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(event) + "\n" for event in [*episode.events, summary]))
         print(f"{model_label} {task.name} seed={seed} reward={episode.reward:.2f} end={episode.info.get('end')} "
-              f"steps={episode.info.get('steps')} cost={episode.cost:.3f} total={spent:.2f}", flush=True)
-    return spent
+              f"steps={episode.info.get('steps')} cost={episode.cost:.3f} total={total:.2f}", flush=True)
+
+    with ThreadPoolExecutor(max_workers=arguments.workers) as pool:
+        futures = [pool.submit(play_one, task, seed) for task, seed in runs]
+        try:
+            for future in futures:
+                future.result()
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
 
 
 FINDING_CHECKPOINTS = {"finding", "ip", "user", "flag"}
@@ -230,6 +264,7 @@ def main() -> None:
     play_parser.add_argument("--out", required=True)
     play_parser.add_argument("--cap", type=float, default=50.0, help="stop when the run directory has spent this many USD")
     play_parser.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    play_parser.add_argument("--workers", type=int, default=1, help="episodes that run at the same time")
     play_parser.add_argument("--env-file", default=str(DEFAULT_ENV_FILE))
     play_parser.set_defaults(handler=play)
     report_parser = commands.add_parser("report", help="print the results table")

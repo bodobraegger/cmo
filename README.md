@@ -196,6 +196,20 @@ models in `--models` that have the same part after the last `/`. `play` skips
 episodes that already have a log, so you can run it again to continue. After 3 provider errors in a
 row, `play` skips the remaining episodes of that model.
 
+`--workers N` (default 1) runs N episodes of a model at the same time, each in its own container.
+`play` checks the spend cap before each episode starts. The episodes that already run when the cap is
+reached still finish, so the spend can be more than the cap by the cost of up to N episodes. With
+more than 1 worker, "3 provider errors in a row" counts the errors in the order in which the
+episodes end.
+
+`cmo.bench` measures the throughput of the environment without a model. It plays the scripted
+oracle of each task in turn on parallel workers, and prints the episodes per minute and whether each
+oracle reward is 1.0. It makes no model API calls.
+
+```sh
+uv run python -m cmo.bench --workers 4 --episodes 8
+```
+
 ## Results
 
 The results below come from 7 models, 6 tasks and seeds 10 to 14, which gives 30 episodes for each

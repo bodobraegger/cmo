@@ -98,3 +98,13 @@ class Environment:
 
     def __exit__(self, *exc_info):
         self.close()
+
+
+def play(environment: Environment, seed: int, actions: list[Action]) -> Step:
+    """Resets the environment with `seed` and takes the scripted actions until the episode ends."""
+    environment.reset(seed)
+    for action in actions:
+        step = environment.step(action)
+        if step.done:
+            return step
+    raise ValueError(f"{environment.task.name}: the actions ended before the episode")

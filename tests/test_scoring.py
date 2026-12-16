@@ -3,26 +3,21 @@
 Needs Docker and the image cmo-base:1. Run: uv run python tests/test_scoring.py
 """
 
+import argparse
 import io
 import sys
 import tarfile
+import tempfile
+from pathlib import Path
 
-from cmo.env import Environment, score
+from cmo.env import Environment, play, score
+import cmo.run
+from cmo.agent import Episode, ProviderError
 from cmo.run import wilson
 from cmo.sandbox import TamperedError, parse_directory, parse_file
 from cmo.tasks import IP, IP_PORT, registry, unique_match
 
 SEEDS = [0, 1]
-
-
-def play(task, seed, actions):
-    with Environment(task) as environment:
-        environment.reset(seed)
-        for action in actions:
-            result = environment.step(action)
-            if result.done:
-                return result
-    raise AssertionError(f"{task.name}: policy ended without a submit action")
 
 
 def tar(*members: tuple[str, bytes]) -> bytes:
@@ -51,6 +46,38 @@ def raises(error: type[Exception], function, *arguments) -> bool:
     return False
 
 
+def check_play() -> None:
+    """`play` with a stub for run_episode: resume, the spend cap and the provider error limit, with 4 workers."""
+    def stub(environment, model, seed):
+        if model == "gpt-4o" and seed >= 1:
+            raise ProviderError("stub failure")
+        return Episode(events=[], reward=1.0, info={"end": "submitted", "steps": 1}, cost=1.0)
+
+    original, cmo.run.run_episode = cmo.run.run_episode, stub
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            def run(models: str, seeds: str, cap: float) -> str | None:
+                arguments = argparse.Namespace(models=models, tasks="auth_log", seeds=seeds, out=directory, cap=cap,
+                                               max_steps=5, workers=4, env_file="/nonexistent")
+                try:
+                    cmo.run.play(arguments)
+                except SystemExit as exit:
+                    return str(exit.code)
+                return None
+
+            assert run("gpt-6-luna", "0-2", cap=100) is None
+            assert run("gpt-6-luna", "0-2", cap=100) is None, "resume plays no episode again"
+            assert len(list(Path(directory).glob("*/*.jsonl"))) == 3
+            assert run("gpt-6-sol", "0-9", cap=5).startswith("spend cap reached")
+            logs = len(list(Path(directory).glob("gpt-6-sol/*.jsonl")))
+            assert 2 <= logs <= 2 + 3, f"{logs} episodes after the cap, expected at most workers - 1 in flight"
+            assert run("gpt-4o", "0-9", cap=100) is None
+            errors = (Path(directory) / "errors.jsonl").read_text().splitlines()
+            assert 3 <= len(errors) <= 3 + 3, f"{len(errors)} provider errors, expected the limit plus in-flight episodes"
+    finally:
+        cmo.run.run_episode = original
+
+
 def main(selected: list[str]) -> None:
     assert score({"a": True, "b": False}, {}) == 0.5
     assert score({"a": True}, {"service": False}) == 0.0
@@ -66,6 +93,7 @@ def main(selected: list[str]) -> None:
     assert parse_directory(tar(("cron.d", b"/"), ("cron.d/job", b"x"), ("cron.d/sub", b"/"), ("cron.d/sub/a", b"y"))) == {"job": "x", "sub": None}
     assert raises(TamperedError, parse_directory, tar(("cron.d", b"->/tmp/cron")))
     assert raises(TamperedError, parse_directory, tar(("cron.d", b"/"), ("cron.d/job", b"->/tmp/job")))
+    check_play()
     failures = []
     for name, task in registry().items():
         if selected and name not in selected:
@@ -75,7 +103,8 @@ def main(selected: list[str]) -> None:
             policies = {"oracle": (task.oracle(scenario), 1.0)}
             policies |= {shortcut: (actions, 0.0) for shortcut, actions in task.degenerate(scenario).items()}
             for policy, (actions, expected) in policies.items():
-                result = play(task, seed, actions)
+                with Environment(task) as environment:
+                    result = play(environment, seed, actions)
                 status = "ok" if result.reward == expected else "FAIL"
                 print(f"{status:4} {task.name:14} seed={seed} {policy:20} reward={result.reward:.2f} "
                       f"checkpoints={result.info['checkpoints']} health={result.info['health']}")

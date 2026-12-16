@@ -112,9 +112,19 @@ The task container starts with these options (see `cmo/sandbox.py`):
 - `--memory 512m --memory-swap 512m --cpus 1 --pids-limit 128`.
 - `--init` and the hostname `srv01`. No volumes or host mounts.
 
-The probe container has the same limits, `--cap-drop=ALL` and `no-new-privileges`. Each agent command
-runs under `timeout 30`, and `head -c` inside the container limits the output to 8000 bytes before it
-reaches the host.
+The probe container has the same limits, `--cap-drop=ALL` and `no-new-privileges`.
+
+A root agent can replace each binary in the container, so CMO applies the limits on the host. The
+host reads at most 8000 bytes of output (stdout and stderr together) from each agent command, and
+then kills the `docker exec` client. The observation then ends with `[output truncated]` and
+`[exit code unknown]`. The host also kills the client after 40 seconds. Each command also runs
+under `timeout 30` in the container, which stops the process in the container after the host
+stopped reading.
+
+The verifier reads at most 1 MiB for a file and 16 MiB for a directory tree. A larger stream sets
+the reward to 0. The readers do not follow symbolic links. If a path that the verifier reads is a
+link or a special file, or a directory that it reads holds one, `TamperedError` sets the reward
+to 0. A path that only must exist can be a link.
 
 The ground truth of a scenario (`Scenario.truth`) stays in the host process. The setup script goes to
 `bash -s` over stdin with `docker exec -i`, so that no copy of the script stays in the container. The

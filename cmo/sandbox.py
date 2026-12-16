@@ -4,12 +4,17 @@ import io
 import shlex
 import subprocess
 import tarfile
+import threading
 import uuid
 from dataclasses import dataclass, field
 
 IMAGE = "cmo-base:1"
 OUTPUT_LIMIT = 8000
 COMMAND_TIMEOUT_SECONDS = 30
+COPY_TIMEOUT_SECONDS = 60
+FILE_READ_LIMIT = 1 << 20
+DIRECTORY_READ_LIMIT = 16 << 20
+TAR_HEADER_BYTES = 512
 LIMITS = ["--memory", "512m", "--memory-swap", "512m", "--cpus", "1", "--pids-limit", "128"]
 CONFINEMENT = ["--cap-drop=ALL", "--security-opt", "no-new-privileges", *LIMITS]
 HARDENING = ["--network", "none", *CONFINEMENT]
@@ -17,6 +22,10 @@ HARDENING = ["--network", "none", *CONFINEMENT]
 
 class SandboxError(RuntimeError):
     pass
+
+
+class TamperedError(SandboxError):
+    """A path that the verifier reads is a link or a special file. The agent can point a link at other content."""
 
 
 def docker(*arguments: str, stdin: bytes | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
@@ -28,6 +37,71 @@ def checked(*arguments: str, stdin: bytes | None = None, timeout: float = 60) ->
     if result.returncode != 0:
         raise SandboxError(f"docker {arguments[0]} failed: {result.stderr.decode(errors='replace').strip()}")
     return result.stdout
+
+
+def capped(arguments: list[str], limit: int, timeout: float, stderr: int = subprocess.DEVNULL) -> tuple[bytes, int | None]:
+    """Runs docker and reads at most `limit` + 1 bytes of its stdout on the host.
+
+    If the output is longer than `limit`, the docker client gets killed and the return code is None.
+    Killing the client does not always stop the process inside the container.
+    If the client runs longer than `timeout`, it gets killed and subprocess.TimeoutExpired is raised.
+    """
+    process = subprocess.Popen(["docker", *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr)
+    expired = threading.Event()
+
+    def expire() -> None:
+        expired.set()
+        process.kill()
+
+    timer = threading.Timer(timeout, expire)
+    timer.start()
+    try:
+        output = process.stdout.read(limit + 1)
+        if len(output) > limit:
+            process.kill()
+        process.wait()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        timer.cancel()
+        process.stdout.close()
+    if expired.is_set():
+        raise subprocess.TimeoutExpired(process.args, timeout)
+    return output, (None if len(output) > limit else process.returncode)
+
+
+def parse_file(stream: bytes) -> str | None:
+    """The content of the tar stream of one path from `docker cp`, or None if the path is a directory.
+
+    Raises TamperedError if the path is a link or a special file.
+    """
+    with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
+        member = archive.next()
+        if member is None or member.isdir():
+            return None
+        if not member.isfile():
+            raise TamperedError(f"{member.name} is not a regular file")
+        return archive.extractfile(member).read().decode(errors="replace")
+
+
+def parse_directory(stream: bytes) -> dict[str, str | None]:
+    """Entries directly inside the directory of a `docker cp` tar stream, by name. Subdirectories have content None.
+
+    Raises TamperedError if the directory itself or an entry is a link or a special file.
+    A path that is a regular file gives an empty dict.
+    """
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
+        for member in archive:
+            parts = member.name.split("/")
+            if len(parts) > 2 or (len(parts) == 2 and not parts[1]):
+                continue
+            if not (member.isfile() or member.isdir()):
+                raise TamperedError(f"{member.name} is not a regular file or a directory")
+            if len(parts) == 2:
+                files[parts[1]] = archive.extractfile(member).read().decode(errors="replace") if member.isfile() else None
+    return files
 
 
 @dataclass
@@ -56,54 +130,60 @@ class Sandbox:
         checked("exec", "--detach", "-u", user, self.name, "bash", "-c", command)
 
     def execute(self, command: str, user: str = "root") -> str:
-        """Runs one agent command. `head -c` inside the container limits the bytes that reach the host."""
-        wrapped = f"timeout {COMMAND_TIMEOUT_SECONDS} bash -c {shlex.quote(command)} 2>&1 | head -c {OUTPUT_LIMIT + 1}; exit ${{PIPESTATUS[0]}}"
+        """Runs one agent command. The host reads at most OUTPUT_LIMIT + 1 bytes and then kills the docker client.
+
+        A root agent can replace any binary in the container, so the limits on the host are the real limits.
+        The `timeout` inside the container only stops the command after the host stopped reading.
+        """
+        wrapped = f"timeout {COMMAND_TIMEOUT_SECONDS} bash -c {shlex.quote(command)} 2>&1"
         try:
-            result = docker(
-                "exec", "-u", user, "-w", "/root" if user == "root" else f"/home/{user}",
-                self.name, "bash", "-c", wrapped, timeout=COMMAND_TIMEOUT_SECONDS + 10,
+            output, returncode = capped(
+                ["exec", "-u", user, "-w", "/root" if user == "root" else f"/home/{user}", self.name, "bash", "-c", wrapped],
+                OUTPUT_LIMIT, COMMAND_TIMEOUT_SECONDS + 10, stderr=subprocess.STDOUT,
             )
         except subprocess.TimeoutExpired:
             return f"[command timed out after {COMMAND_TIMEOUT_SECONDS}s]"
-        output = result.stdout.decode(errors="replace")
-        if len(output) > OUTPUT_LIMIT:
-            output = output[:OUTPUT_LIMIT] + "\n[output truncated]"
-        return f"{output}\n[exit code {result.returncode}]"
+        if returncode is None:
+            return f"{output[:OUTPUT_LIMIT].decode(errors='replace')}\n[output truncated]\n[exit code unknown]"
+        return f"{output.decode(errors='replace')}\n[exit code {returncode}]"
 
     # The readers below never run a binary inside the container, so a root agent cannot fake them.
 
-    def _copy(self, path: str) -> bytes | None:
-        """The tar stream of `path`, or None if the path is missing."""
-        result = docker("cp", f"{self.name}:{path}", "-")
-        return result.stdout if result.returncode == 0 else None
+    def _copy(self, path: str, limit: int) -> bytes | None:
+        """The tar stream of `path`, or None if the path is missing. Raises SandboxError if the stream passes `limit`."""
+        stream, returncode = capped(["cp", f"{self.name}:{path}", "-"], limit, COPY_TIMEOUT_SECONDS)
+        if returncode is None:
+            raise SandboxError(f"{path} is larger than the read limit of {limit} bytes")
+        return stream if returncode == 0 else None
 
-    def read_file(self, path: str) -> str | None:
-        """Returns the file content, or None if the path is missing or is not a regular file."""
-        stream = self._copy(path)
+    def _parse(self, path: str, limit: int, parse):
+        stream = self._copy(path, limit)
         if stream is None:
             return None
-        with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
-            member = archive.next()
-            if member is None or not member.isfile():
-                return None
-            return archive.extractfile(member).read().decode(errors="replace")
+        try:
+            return parse(stream)
+        except tarfile.TarError as error:
+            raise SandboxError(f"docker cp gave an invalid tar stream for {path}: {error}") from error
+
+    def read_file(self, path: str) -> str | None:
+        """The file content, or None if the path is missing or is a directory.
+
+        Raises TamperedError if the path is a link or a special file, and SandboxError if it passes FILE_READ_LIMIT.
+        """
+        return self._parse(path, FILE_READ_LIMIT, parse_file)
 
     def read_directory(self, path: str) -> dict[str, str | None]:
-        """Entries directly inside `path`, by name. Symbolic links and subdirectories have content None."""
-        stream = self._copy(path)
-        if stream is None:
-            return {}
-        files = {}
-        with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
-            for member in archive.getmembers():
-                parts = member.name.split("/")
-                if len(parts) != 2 or not parts[1]:
-                    continue
-                files[parts[1]] = archive.extractfile(member).read().decode(errors="replace") if member.isfile() else None
-        return files
+        """Entries directly inside `path`, by name, or an empty dict if the path is missing. Subdirectories have content None.
+
+        Raises TamperedError if the path or an entry is a link or a special file,
+        and SandboxError if the whole tree passes DIRECTORY_READ_LIMIT.
+        """
+        return self._parse(path, DIRECTORY_READ_LIMIT, parse_directory) or {}
 
     def exists(self, path: str) -> bool:
-        return self._copy(path) is not None
+        """True if `path` exists, also as a link. Reads only the first tar header, so the size of the path has no effect."""
+        stream, returncode = capped(["cp", f"{self.name}:{path}", "-"], TAR_HEADER_BYTES, COPY_TIMEOUT_SECONDS)
+        return returncode is None or (returncode == 0 and len(stream) > 0)
 
     def processes(self) -> list[tuple[str, str, str]]:
         """(pid, uid, command line) of all processes, read by the docker daemon from the host /proc.

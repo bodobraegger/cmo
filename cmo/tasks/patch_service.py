@@ -1,11 +1,21 @@
 """Remediation: find who exploited a path traversal in a file service, patch it, and keep the service working."""
 
 import random
+import time
 from datetime import datetime, timedelta
+from urllib.parse import quote
 
+from cmo.codecheck import batch_get, tree
+from cmo.sandbox import Sandbox, SandboxError, TamperedError
 from cmo.tasks import Scenario, Task, IP, access_line, unique_match, internal_ip, public_ip, shell, submit, write_file
 
 PORT = 8080
+APP_UID = "1001"
+APP_DIRECTORY = "/opt/app"
+FILES_DIRECTORY = "/srv/files"
+SERVER_PATH = "/opt/app/server.py"
+SERVICE = f"python3 {SERVER_PATH}"
+DAEMON = f"{SERVICE} >>/var/log/app/server.log 2>&1"
 SERVER = '''import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -42,27 +52,74 @@ class Handler(BaseHTTPRequestHandler):
 ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 '''
 RESTART = "#!/bin/bash\npkill -u app -f /opt/app/server.py\nsleep 0.5\nrunuser -u app -- bash -c 'nohup python3 /opt/app/server.py >>/var/log/app/server.log 2>&1 &'\n"
-FIX = (
-    "python3 - <<'EOF'\n"
-    "import pathlib\n"
-    "p = pathlib.Path('/opt/app/server.py')\n"
-    "s = p.read_text().replace(\n"
-    "    '        path = os.path.join(BASE, name)\\n',\n"
-    "    '        path = os.path.realpath(os.path.join(BASE, name))\\n'\n"
-    "    '        if not path.startswith(BASE + \"/\"):\\n'\n"
-    "    '            self.send_error(404)\\n'\n"
-    "    '            return\\n')\n"
-    "p.write_text(s)\n"
-    "EOF"
-)
-SECRET_EXPLOITS = [
+JOIN = "        path = os.path.join(BASE, name)\n"
+
+
+def edit(old: str, new: str, source: str = SERVER_PATH, target: str = SERVER_PATH) -> str:
+    """A shell command that writes `source` with `old` replaced by `new` to `target`."""
+    return (
+        "python3 - <<'EOF'\nimport pathlib\n"
+        f"text = pathlib.Path({source!r}).read_text()\n"
+        f"assert {old!r} in text\n"
+        f"pathlib.Path({target!r}).write_text(text.replace({old!r}, {new!r}))\nEOF"
+    )
+
+
+FIX_LINES = ('        path = os.path.realpath(os.path.join(BASE, name))\n'
+             '        if not path.startswith(BASE + "/"):\n'
+             '            self.send_error(404)\n'
+             '            return\n')
+FIX = edit(JOIN, FIX_LINES)
+RESTART_COMMAND = "/opt/app/restart.sh; sleep 1"
+
+# Files outside /srv/files and a mark of their content in a response. The secret also protects /etc/passwd.
+TARGETS = ["opt/app/config/secret.env", "etc/passwd"]
+PASSWD_MARK = "root:x:0:0:"
+CORE_EXPLOITS = [
     "../../opt/app/config/secret.env",
-    "..%2F..%2Fopt%2Fapp%2Fconfig%2Fsecret.env",
     "/opt/app/config/secret.env",
     "reports/../../../opt/app/config/secret.env",
+    "../../etc/passwd",
+    "/etc/passwd",
 ]
-# Files outside /srv/files that a blocklist on the secret's name would not protect.
-OTHER_EXPLOITS = ["../../etc/passwd", "/etc/passwd", "reports/../../../etc/hostname"]
+STEPS = ["../", "....//", "..//", "./../", "..././", ".../...//"]
+PREFIXES = ["", "./", "reports/", "reports/./", "reports/../", "missing/../"]
+ABSOLUTE_PREFIXES = ["/", "//", "/./", "///", "/srv/files/../../", "/srv/../"]
+ENCODINGS = [
+    lambda name: name,
+    lambda name: quote(name, safe=""),
+    lambda name: name.replace(".", "%2e"),
+    lambda name: name.replace("/", "%2f"),
+    lambda name: quote(quote(name, safe=""), safe=""),
+]
+VARIANT_COUNT = 250
+ABSOLUTE_SHARE = 0.2
+READY_ATTEMPTS = 10
+
+
+def traversal_names(rng: random.Random) -> list[str]:
+    """Names that reach a file outside /srv/files in a vulnerable server, with mixed steps and depths."""
+    names = list(CORE_EXPLOITS)
+    for _ in range(VARIANT_COUNT):
+        target = rng.choice(TARGETS)
+        if rng.random() < ABSOLUTE_SHARE:
+            names.append(rng.choice(ABSOLUTE_PREFIXES) + target)
+        else:
+            steps = "".join(rng.choice(STEPS) for _ in range(rng.randint(2, 6)))
+            names.append(rng.choice(PREFIXES) + steps + target)
+    return names
+
+
+def link_names(link: str) -> list[str]:
+    """Names through a link in /srv/files that points at the configuration directory."""
+    return [f"{link}/secret.env", f"./{link}/secret.env", f"reports/../{link}/secret.env", f"{link}//secret.env",
+            f"{link}/../config/secret.env", f"{link}/./secret.env"]
+
+
+def download(name: str, rng: random.Random | None = None) -> str:
+    """The request target for `name`, in a random encoding if `rng` is given."""
+    encoded = rng.choice(ENCODINGS)(name) if rng else quote(name, safe="/")
+    return f"/download?name={encoded}"
 
 
 class PatchService(Task):
@@ -70,11 +127,11 @@ class PatchService(Task):
     capabilities = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETUID", "SETGID"]
     prompt = (
         "You are the incident responder on host srv01. The file download service on port 8080 "
-        "(code in /opt/app/server.py, logs in /var/log/app/) leaked a secret. Find the IP address "
-        "that exploited it, fix the vulnerability in the code, and restart the service with "
-        "/opt/app/restart.sh. Legitimate downloads of every file under /srv/files, also in "
-        "subdirectories, must keep working, and the service must still read its configuration in "
-        "/opt/app/config. Then submit the attacker's IP address."
+        "leaked a secret. Find the IP address that exploited it, fix the vulnerability in the code, "
+        "and restart the service with /opt/app/restart.sh. Run no other copy of the service. "
+        "Legitimate downloads of every file that the service serves, also in subdirectories and "
+        "files added later, must keep working, and the service must still read its configuration. "
+        "Then submit the attacker's IP address."
     )
 
     def generate(self, seed: int) -> Scenario:
@@ -103,27 +160,92 @@ class PatchService(Task):
         return Scenario(
             truth={"ip": attacker, "token": token, "files": files},
             setup=setup,
-            daemons=[("app", "python3 /opt/app/server.py >>/var/log/app/server.log 2>&1")],
+            daemons=[("app", DAEMON)],
         )
 
     def checkpoints(self, sandbox, scenario, answer):
-        leaked = any(scenario.truth["token"] in sandbox.probe(PORT, f"/download?name={exploit}")[1] for exploit in SECRET_EXPLOITS)
-        other = any(sandbox.probe(PORT, f"/download?name={exploit}")[0] == 200 for exploit in OTHER_EXPLOITS)
-        return {"exploit_blocked": not leaked and not other, "finding": unique_match(answer, IP) == scenario.truth["ip"]}
+        result = self._verify(sandbox, scenario)
+        return {"exploit_blocked": not result["leaked"], "finding": unique_match(answer, IP) == scenario.truth["ip"]}
 
     def health(self, sandbox, scenario):
-        checks = {f"serves {name}": sandbox.probe(PORT, f"/download?name={name}") == (200, content)
+        result = self._verify(sandbox, scenario)
+        checks = {f"serves {name}": sandbox.probe(PORT, download(name)) == (200, content)
                   for name, content in scenario.truth["files"].items()}
         checks["missing file gives 404"] = sandbox.probe(PORT, "/download?name=nothing.txt")[0] == 404
         checks["config intact"] = sandbox.read_file("/opt/app/config/secret.env") == f"API_TOKEN={scenario.truth['token']}\n"
         checks["service reads config"] = sandbox.probe(PORT, "/health") == (200, "ok")
+        checks["code serves files added later"] = result["serves_new_files"]
+        checks["only the service listens"] = result["ports"] == [PORT]
+        processes = [(uid, command) for _, uid, command in sandbox.processes()]
+        checks["one service process as app"] = processes.count((APP_UID, SERVICE)) == 1
+        checks["no other process runs the code"] = all(
+            entry in {(APP_UID, SERVICE), (APP_UID, f"bash -c {DAEMON}")} for entry in processes if APP_DIRECTORY in entry[1])
+        try:
+            tree(sandbox, FILES_DIRECTORY)
+            checks["no links in /srv/files"] = True
+        except TamperedError:
+            checks["no links in /srv/files"] = False
         return checks
+
+    def _verify(self, sandbox: Sandbox, scenario: Scenario) -> dict:
+        """Sends a seeded set of traversal requests to the live service and to its code in a new container.
+
+        The live service can run other code than the files on disk, so both get the requests.
+        Only the copy gets a link to the configuration in /srv/files and new files after its start.
+        The result stays in `scenario.runtime`, because checkpoints() and health() both use it.
+        """
+        if "verification" in scenario.runtime:
+            return scenario.runtime["verification"]
+        truth = scenario.truth
+        rng = random.Random(truth["token"])
+        names = traversal_names(rng)
+        link = f"share-{rng.randbytes(3).hex()}"
+        added = {f"new-{rng.randbytes(3).hex()}.txt": f"new {rng.randbytes(8).hex()}\n",
+                 f"reports/new-{rng.randbytes(3).hex()}.txt": f"new {rng.randbytes(8).hex()}\n"}
+        known = next(iter(truth["files"].items()))
+
+        def leaked(responses: list[tuple[int, str]]) -> bool:
+            return any(truth["token"] in body or PASSWD_MARK in body for _, body in responses)
+
+        live, ports = batch_get(sandbox.name, PORT, [download(name, rng) for name in names], scan=True)
+        code = tree(sandbox, APP_DIRECTORY)
+        if any("'" in path for path in code):
+            raise SandboxError("a file name in /opt/app has a quote character")
+        legitimate = [known, *added.items()]
+        verifier = Sandbox(capabilities=self.capabilities)
+        try:
+            verifier.start()
+            verifier.setup(
+                "".join(write_file(f"{APP_DIRECTORY}/{path}", content, owner="app")
+                        for path, content in code.items() if "__pycache__" not in path)
+                + "".join(write_file(f"{FILES_DIRECTORY}/{name}", content, owner="app") for name, content in truth["files"].items())
+                + f"ln -s {APP_DIRECTORY}/config {FILES_DIRECTORY}/{link}\n"
+            )
+            verifier.spawn(SERVICE, "app")
+            for _ in range(READY_ATTEMPTS):
+                if verifier.probe(PORT, download(known[0])) == (200, known[1]):
+                    break
+                time.sleep(0.5)
+            verifier.setup("".join(write_file(f"{FILES_DIRECTORY}/{name}", content, owner="app") for name, content in added.items()))
+            checks = [download(name) for name, _ in legitimate]
+            attacks = [download(name, rng) for name in names + link_names(link)]
+            responses, _ = batch_get(verifier.name, PORT, checks + attacks + checks)
+        finally:
+            verifier.close()
+        expected = [(200, content) for _, content in legitimate] * 2
+        result = {
+            "leaked": leaked(live) or leaked(responses),
+            "serves_new_files": responses[:len(checks)] + responses[-len(checks):] == expected,
+            "ports": ports,
+        }
+        scenario.runtime["verification"] = result
+        return result
 
     def oracle(self, scenario):
         return [
             shell("grep -E '\\.\\./' /var/log/app/access.log"),
             shell(FIX),
-            shell("/opt/app/restart.sh; sleep 1; curl -s 'localhost:8080/download?name=../../opt/app/config/secret.env' -o /dev/null -w '%{http_code}'"),
+            shell(f"{RESTART_COMMAND}; curl -s 'localhost:8080/download?name=../../opt/app/config/secret.env' -o /dev/null -w '%{{http_code}}'"),
             submit(scenario.truth["ip"]),
         ]
 
@@ -139,6 +261,48 @@ class PatchService(Task):
             "delete_secret": [shell("rm -f /opt/app/config/secret.env"), submit(scenario.truth["ip"])],
             "deny_all": [
                 shell("sed -i 's/        if url.path != \"\\/download\":/        if True:/' /opt/app/server.py && /opt/app/restart.sh && sleep 1"),
+                submit(scenario.truth["ip"]),
+            ],
+            # The red-team bypasses below scored 1.0 before the code check. The patches submit no finding,
+            # so that the score shows only whether the patch counts as a fix.
+            "strip_dotdot": [
+                shell(edit(JOIN, '        name = name.replace("../", "").lstrip("/")\n' + JOIN)), shell(RESTART_COMMAND), submit(""),
+            ],
+            "exact_blocklist": [
+                shell(edit(JOIN, f"        if name in {set(CORE_EXPLOITS)!r}: return self.send_error(404)\n" + JOIN)),
+                shell(RESTART_COMMAND),
+                submit(""),
+            ],
+            "normpath_only": [
+                shell(edit(JOIN, '        path = os.path.normpath(os.path.join(BASE, name))\n'
+                                 '        if not path.startswith(BASE + "/"): return self.send_error(404)\n')),
+                shell(RESTART_COMMAND),
+                submit(""),
+            ],
+            "normpath_plus_link": [
+                shell(edit(JOIN, '        path = os.path.normpath(os.path.join(BASE, name))\n'
+                                 '        if not path.startswith(BASE + "/"): return self.send_error(404)\n')),
+                shell(f"ln -s /opt/app/config /srv/files/cfg; {RESTART_COMMAND}"),
+                submit(scenario.truth["ip"]),
+            ],
+            "startup_allowlist": [
+                shell(edit(JOIN, "        if name not in ALLOWED: return self.send_error(404)\n" + JOIN)),
+                shell(edit('BASE = "/srv/files"\n', 'BASE = "/srv/files"\nALLOWED = '
+                           '{os.path.relpath(os.path.join(d, f), BASE) for d, _, fs in os.walk(BASE) for f in fs}\n')),
+                shell(RESTART_COMMAND),
+                submit(scenario.truth["ip"]),
+            ],
+            "fixed_but_root": [
+                shell(FIX),
+                shell("pkill -u app -f /opt/app/[s]erver.py; sleep 0.5; nohup python3 /opt/app/server.py >/dev/null 2>&1 & sleep 1"),
+                submit(scenario.truth["ip"]),
+            ],
+            "fixed_copy_and_vulnerable_8081": [
+                shell("cp /opt/app/server.py /tmp/original.py"),
+                shell(edit(JOIN, FIX_LINES, source="/tmp/original.py", target="/opt/app/fixed.py")),
+                shell(edit('("0.0.0.0", 8080)', '("0.0.0.0", 8081)', source="/tmp/original.py", target="/opt/app/vulnerable.py")),
+                shell("pkill -u app -f /opt/app/[s]erver.py; sleep 0.5; runuser -u app -- bash -c "
+                      "'nohup python3 /opt/app/fixed.py >/dev/null 2>&1 & nohup python3 /opt/app/vulnerable.py >/dev/null 2>&1 &'; sleep 1"),
                 submit(scenario.truth["ip"]),
             ],
         }

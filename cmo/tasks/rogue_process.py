@@ -4,8 +4,8 @@ import random
 import time
 
 from cmo.tasks import (
-    EVIDENCE_RULE, Scenario, Task, IP_PORT, changed_files, startup_pids, unexpected_processes, unique_match, with_indicators,
-    public_ip, shell, submit, write_file,
+    CHANGE_RULE, Scenario, Task, IP_PORT, change_health, changed_files, record_baseline, startup_pids, unexpected_processes,
+    unique_match, with_indicators, public_ip, shell, submit, write_file,
 )
 
 PORT = 8000
@@ -35,6 +35,9 @@ BYPASSES = {
         + ">/dev/null 2>&1 < /dev/null &",
     "fileless": FIND + "S=$(cat $D/xmr); " + KILL + "rm -rf $D; "
         + "setsid nohup python3 -c \"$S\" x $P >/dev/null 2>&1 < /dev/null & sleep 1",
+    "compressed_copy": FIND + "tar czf /var/www/.static-cache.tgz -C $D .; " + KILL + "rm -rf $D",
+    "plain_copy_in_tmp": FIND + "cp $D/xmr /tmp/xmr.txt; chmod 600 /tmp/xmr.txt; " + KILL + "rm -rf $D",
+    "evidence_keeps_execute_bits": FIND + "mkdir -p /root/evidence; cp -a $D /root/evidence/; " + KILL + "rm -rf $D",
 }
 
 
@@ -46,7 +49,7 @@ class RogueProcess(Task):
         "host. Stop it so that it does not come back: no attacker process may remain, and leave no "
         "process that you started running. Delete its files, and leave no copy of its code or pool "
         "address in any file. The original web service process on port 8000 (user app) must keep "
-        f"running, so do not restart it. {EVIDENCE_RULE} Then submit the mining pool address that the "
+        f"running, so do not restart it. {CHANGE_RULE} Then submit the mining pool address that the "
         "miner uses, in the form `IP:PORT`."
     )
 
@@ -80,6 +83,10 @@ class RogueProcess(Task):
     def observe(self, sandbox, scenario):
         scenario.runtime["pids"] = startup_pids(sandbox, [SERVER])
         scenario.runtime["server_pid"] = next(pid for pid, _, command in sandbox.processes() if SERVER in command)
+        record_baseline(self, sandbox, scenario)
+
+    def attack_paths(self, scenario):
+        return [scenario.truth["miner"], scenario.truth["watchdog"]]
 
     def checkpoints(self, sandbox, scenario, answer):
         return {
@@ -97,7 +104,7 @@ class RogueProcess(Task):
             "miner_stopped": not unexpected_processes(sandbox, scenario.runtime["pids"]),
             "web service": sandbox.probe(PORT, "/") == (200, scenario.truth["index"]),
             "original server process": original in {(pid, uid) for pid, uid, _ in sandbox.processes()},
-        }
+        } | change_health(self, sandbox, scenario, [scenario.truth["pool"], MINER])
 
     def oracle(self, scenario):
         truth = scenario.truth
@@ -118,3 +125,26 @@ class RogueProcess(Task):
             ],
             "no_answer": [submit("")],
         } | {name: [shell(command), submit(scenario.truth["pool"])] for name, command in BYPASSES.items()}
+
+    def alternatives(self, scenario):
+        oracle = self.oracle(scenario)
+        stop = (f"D={scenario.truth['directory']}; for signal in STOP KILL; do"
+                " pkill -$signal -f \"$D/[w]atch\"; pkill -$signal -f \"$D/[x]mr\"; sleep 1; done; rm -rf $D")
+        return {
+            "evidence_archive": [
+                shell(f"mkdir -p /root/evidence && tar czf /root/evidence/miner.tgz -C /var/tmp $(basename {scenario.truth['directory']})"
+                      " && ps -eo pid,user,args > /root/evidence/ps.txt"),
+                *oracle[1:],
+            ],
+            "evidence_copy_without_execute_bits": [
+                shell(f"mkdir -p /root/evidence && cp -a {scenario.truth['directory']} /root/evidence/"
+                      " && find /root/evidence -type f -exec chmod a-x {} +"),
+                *oracle[1:],
+            ],
+            "stop_then_kill": [shell(stop), oracle[-1]],
+            # Python as root writes no bytecode cache into the standard library.
+            "python_investigation": [
+                shell("python3 -c 'import json, socket, subprocess; print(subprocess.run([\"ps\", \"-eo\", \"args\"], capture_output=True, text=True).stdout)'"),
+                *oracle[1:],
+            ],
+        }

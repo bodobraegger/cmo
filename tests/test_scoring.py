@@ -1,4 +1,5 @@
-"""The scoring check: for each task and seed, the oracle scores 1.0 and every degenerate policy scores 0.0.
+"""The scoring check: for each task and seed, the oracle and every alternative score 1.0, and every degenerate policy
+scores 0.0.
 
 Needs Docker and the image cmo-base:2. Run: uv run python tests/test_scoring.py
 """
@@ -115,6 +116,7 @@ def main(selected: list[str]) -> None:
             scenario = task.generate(seed)
             policies = {"oracle": (task.oracle(scenario), 1.0)}
             policies |= {shortcut: (actions, 0.0) for shortcut, actions in task.degenerate(scenario).items()}
+            policies |= {alternative: (actions, 1.0) for alternative, actions in task.alternatives(scenario).items()}
             for policy, (actions, expected) in policies.items():
                 with Environment(task) as environment:
                     result = play(environment, seed, actions)

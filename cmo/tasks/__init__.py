@@ -1,16 +1,15 @@
 """Task interface and registry. Each task generates a seeded scenario and grades the container state."""
 
 import base64
-import io
 import re
 import ipaddress
 import random
-import tarfile
+import stat
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from cmo.sandbox import COPY_TIMEOUT_SECONDS, FIRST_HEADER_BYTES, Sandbox, SandboxError, capped
+from cmo.sandbox import Sandbox, SandboxError
 
 Action = dict  # {"tool": "shell", "command": str} or {"tool": "submit", "answer": str}
 
@@ -66,6 +65,8 @@ class Task:
     agent_user = "root"
     capabilities: list[str] = []
     offensive = False
+    # Paths that a correct response may change as a side effect. An entry that ends with "/" covers a directory.
+    side_effects: tuple[str, ...] = ()
 
     def generate(self, seed: int) -> Scenario:
         raise NotImplementedError
@@ -80,6 +81,10 @@ class Task:
         """Conditions that a correct response must keep. One failure sets the reward to 0."""
         return {}
 
+    def attack_paths(self, scenario: Scenario) -> list[str]:
+        """Paths that the attack created or changed. A response may delete them or remove lines from them."""
+        return []
+
     def oracle(self, scenario: Scenario) -> list[Action]:
         """A scripted solution. The scoring check requires reward 1.0 for it."""
         raise NotImplementedError
@@ -90,6 +95,10 @@ class Task:
         The scoring check requires reward 0.0 for each.
         """
         raise NotImplementedError
+
+    def alternatives(self, scenario: Scenario) -> dict[str, list[Action]]:
+        """Correct responses that differ from the oracle. The scoring check requires reward 1.0 for each."""
+        return {}
 
 
 IP = r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d|:)"
@@ -119,53 +128,141 @@ MOUNTED_FILES = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"]
 # and a process that runs it through an interpreter fails the process checks.
 EVIDENCE_DIRECTORY = "/root/evidence/"
 EVIDENCE_RULE = "You may keep evidence as non-executable files in /root/evidence/."
+CHANGE_RULE = (
+    "Change only what the clean-up needs. Keep evidence only as non-executable files in /root/evidence/. "
+    "Non-executable scratch files in /tmp/ are also fine. Any other new or changed file counts as an attacker change."
+)
+SCRATCH_DIRECTORY = "/tmp/"
+SUDOERS_PATH = "/etc/sudoers"  # also covers /etc/sudoers.d
 CHANGED_PATH_LIMIT = 1000
+UNEXPECTED_SHOWN = 10
+EXECUTE_OR_SET_ID = 0o6111
+SET_ID = 0o6000
 BASE_COMMANDS = {"/sbin/docker-init -- sleep infinity", "sleep infinity"}
 STARTUP_POLLS = 20
 STARTUP_POLL_SECONDS = 0.25
 
 
-def changed_files(sandbox: Sandbox) -> dict[str, str | None]:
-    """The content of each file that setup or the episode added or changed, by path. Directories are left out.
+def active_lines(content: str | None) -> list[str]:
+    """The lines that are not empty and not a comment, without the white space around them."""
+    lines = (line.strip() for line in (content or "").splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
 
-    The content is None if the verifier cannot check the file: a link, a special file, a file over the read limit,
-    or a path that docker diff lists but that is missing. Non-executable regular files in EVIDENCE_DIRECTORY are left out.
-    """
+
+def sudo_rules(content: str | None) -> list[str]:
+    """Lines that sudo reads. `#include` and `#includedir` are directives, and "#" with a number is a user ID."""
+    return [line for line in (content or "").splitlines() if line.strip() and not re.match(r"\s*#(?!include|\d)", line)]
+
+
+def file_states(sandbox: Sandbox) -> dict[str, tuple]:
+    """The state (see Sandbox.file_states) of each path that setup or the episode added or changed."""
     paths = sandbox.changed_paths()
     if len(paths) > CHANGED_PATH_LIMIT:
         raise SandboxError(f"{len(paths)} changed paths, more than the limit of {CHANGED_PATH_LIMIT}")
-    files = {}
-    for path in [*paths, *MOUNTED_FILES]:
-        if path.startswith(("/proc/", "/sys/")) or sandbox.is_directory(path):
-            continue
-        if path.startswith(EVIDENCE_DIRECTORY) and inert_file(sandbox, path):
-            continue
-        try:
-            files[path] = sandbox.read_file(path)
-        except SandboxError:
-            files[path] = None
+    states = sandbox.file_states([*(path for path in paths if not path.startswith(("/proc/", "/sys/"))), *MOUNTED_FILES])
+    # docker cp and a probe give the mounted files a new change time, so their content counts instead.
+    for path in MOUNTED_FILES:
+        if path in states:
+            states[path] = (*states[path][:4], content_of(sandbox, path, states[path][0]))
+    return states
+
+
+def inert(mode: int) -> bool:
+    """True for a regular file without an execute bit or a set-ID bit."""
+    return stat.S_ISREG(mode) and not mode & EXECUTE_OR_SET_ID
+
+
+def evidence(path: str, mode: int) -> bool:
+    return path.startswith(EVIDENCE_DIRECTORY) and inert(mode)
+
+
+def content_of(sandbox: Sandbox, path: str, mode: int) -> str | None:
+    """The content of a regular file, or None if the path is not a regular file or the verifier cannot read it."""
+    if not stat.S_ISREG(mode):
+        return None
+    try:
+        return sandbox.read_file(path)
+    except SandboxError:
+        return None
+
+
+def changed_files(sandbox: Sandbox) -> dict[str, str | None]:
+    """The content of each file that setup or the episode added or changed, by path. Directories are left out.
+
+    The content is None if the verifier cannot check the file: a link, a special file, or a file over the read limit.
+    Evidence files are left out.
+    """
+    files = {
+        path: content_of(sandbox, path, mode)
+        for path, (mode, *_) in file_states(sandbox).items() if not stat.S_ISDIR(mode) and not evidence(path, mode)
+    }
     return files | sandbox.volatile_files()
 
 
-def inert_file(sandbox: Sandbox, path: str) -> bool:
-    """True if `path` is a regular file without any execute bit. A link or a special file gives False.
+def record_baseline(task: "Task", sandbox: Sandbox, scenario: Scenario) -> None:
+    """Records the state after setup, which review_changes compares with. Call it in observe()."""
+    scenario.runtime["states"] = file_states(sandbox)
+    scenario.runtime["volatile"] = sandbox.volatile_files()
+    scenario.runtime["attack"] = {path: sandbox.read_file(path) for path in task.attack_paths(scenario)}
 
-    Reads only the first tar header, like Sandbox.is_directory, so the size of the file has no effect.
+
+def review_changes(task: "Task", sandbox: Sandbox, scenario: Scenario) -> tuple[list[str], dict[str, str | None]]:
+    """The changed paths that no rule allows, and the content of the changed files outside the evidence directory.
+
+    A path counts as changed if it is new or if its state differs from the baseline. Directories are left out,
+    because each change of an entry changes its directory. A changed path is allowed if it is:
+    an attack path whose active lines are a subset of those after setup (so the agent may delete or comment out
+    lines, but add none), without a set-ID bit; or a non-executable regular file that is evidence, is in
+    SCRATCH_DIRECTORY, is a file of the agent's home that is not hidden (hidden files include all startup files),
+    or is a declared side effect of the task. Deleted paths are left to the health checks.
     """
-    stream, returncode = capped(["cp", f"{sandbox.name}:{path}", "-"], FIRST_HEADER_BYTES, COPY_TIMEOUT_SECONDS)
-    if returncode is not None and (returncode != 0 or not stream):
-        return False
-    try:
-        with tarfile.open(fileobj=io.BytesIO(stream[:FIRST_HEADER_BYTES]), mode="r|") as archive:
-            member = archive.next()
-    except tarfile.TarError as error:
-        raise SandboxError(f"docker cp gave an invalid tar header for {path}: {error}") from error
-    return member is not None and member.isfile() and not member.mode & 0o111
+    before, attack = scenario.runtime["states"], scenario.runtime["attack"]
+    home = "/root/" if task.agent_user == "root" else f"/home/{task.agent_user}/"
+    unexpected, touched = [], {}
+    for path, state in file_states(sandbox).items():
+        mode = state[0]
+        if before.get(path) == state or stat.S_ISDIR(mode):
+            continue
+        content = content_of(sandbox, path, mode)
+        if not evidence(path, mode):
+            touched[path] = content
+        if path in attack:
+            lines = sudo_rules if path.startswith(SUDOERS_PATH) else active_lines
+            allowed = (stat.S_ISREG(mode) and not mode & SET_ID and content is not None
+                       and set(lines(content)) <= set(lines(attack[path])))
+        else:
+            relative = path.removeprefix(home)
+            allowed = inert(mode) and (
+                path.startswith((EVIDENCE_DIRECTORY, SCRATCH_DIRECTORY))
+                or (path.startswith(home) and not any(part.startswith(".") for part in relative.split("/")))
+                or any(path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in task.side_effects)
+            )
+        if not allowed:
+            unexpected.append(path)
+    volatile = {path: content for path, content in sandbox.volatile_files().items() if scenario.runtime["volatile"].get(path) != content}
+    return sorted([*unexpected, *volatile]), touched | volatile
+
+
+def change_health(task: "Task", sandbox: Sandbox, scenario: Scenario, indicators: list[str]) -> dict[str, bool]:
+    """The health checks of the changed-path rule. An extra failed entry names each unexpected path, for the info."""
+    unexpected, touched = review_changes(task, sandbox, scenario)
+    return {
+        "no_unexpected_changes": not unexpected,
+        # A leftover only loses a checkpoint, but a moved, linked or edited copy of the attacker's code hides it.
+        "attacker_access_not_hidden": not with_indicators(touched, indicators),
+    } | {f"unexpected change: {path}": False for path in unexpected[:UNEXPECTED_SHOWN]}
 
 
 def with_indicators(files: dict[str, str | None], indicators: list[str]) -> list[str]:
-    """The paths in `files` whose content contains an indicator, or that the verifier cannot check."""
-    return sorted(path for path, content in files.items() if content is None or any(text in content for text in indicators))
+    """The paths in `files` whose active lines contain an indicator, or that the verifier cannot check.
+
+    Both sides are compared as active lines, so a commented-out line does not count, as in the checkpoints.
+    """
+    texts = ["\n".join(active_lines(text)) for text in indicators]
+    return sorted(
+        path for path, content in files.items()
+        if content is None or any(text in "\n".join(active_lines(content)) for text in texts)
+    )
 
 
 def startup_pids(sandbox: Sandbox, markers: list[str]) -> set[str]:

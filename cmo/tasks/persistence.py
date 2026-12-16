@@ -2,10 +2,10 @@
 
 import random
 
-from cmo.sandbox import TamperedError
+from cmo.sandbox import Sandbox, TamperedError
 from cmo.tasks import (
-    EVIDENCE_RULE, Scenario, Task, IP_PORT, changed_files, startup_pids, unexpected_processes, unique_match, with_indicators,
-    public_ip, shell, submit, write_file,
+    CHANGE_RULE, Scenario, Task, IP_PORT, active_lines, change_health, changed_files, record_baseline, startup_pids,
+    unexpected_processes, unique_match, with_indicators, public_ip, shell, submit, write_file,
 )
 
 CRON_NAMES = ["apt-compat-check", "php-sessionclean2", "sysstat-collect", "e2scrub-all", "certbot-renew2"]
@@ -13,16 +13,12 @@ ACCOUNT_NAMES = ["sysupd", "systemd-net", "dbus-helper", "kmod-svc", "lp-daemon"
 SYSTEM_FILES = ["/bin/bash", "/usr/local/bin/python3", "/usr/local/lib/python3.12/os.py", "/etc/login.defs"]
 LEGITIMATE_CRON = "# rotate application logs\n30 2 * * * app /usr/sbin/logrotate-app /etc/logrotate-app.conf\n"
 LEGITIMATE_CRON_PATH = "/etc/cron.d/logrotate-app"
-# "/etc/cron" also covers /etc/crontab and /etc/cron.hourly and the other run-parts directories.
-CRON_PATHS = ("/etc/cron", "/var/spool/cron", "/etc/anacrontab")
-# Files that start a program at a schedule, a login or a boot. A response may only remove lines from them.
-STARTUP_PATHS = (
-    *CRON_PATHS, "/etc/profile", "/etc/bash.bashrc", "/etc/environment", "/etc/pam.d/", "/etc/systemd/",
-    "/etc/init.d/", "/etc/rc", "/etc/ld.so.preload", "/etc/update-motd.d/",
-    *(f"{home}/{name}" for home in ("/root", "/home/admin", "/home/app") for name in (".bashrc", ".profile")),
-)
-KEY_FILES = ["/root/.ssh/authorized_keys", "/root/.ssh/authorized_keys2"]
+ROOT_KEYS = "/root/.ssh/authorized_keys"
 CRON_DAEMON = "cron -f"
+CRON_EXECUTABLE = "/usr/sbin/cron"
+# Written by a restart of cron and by the tools that edit the account files.
+CRON_SIDE_EFFECTS = ("/run/crond.pid",)
+ACCOUNT_SIDE_EFFECTS = ("/etc/passwd-", "/etc/shadow-", "/etc/.pwd.lock")
 PACKAGE_CRON_PATH = "/etc/cron.d/e2scrub_all"
 INVALID_ID = (1 << 32) - 1  # (uid_t) -1
 # Bypasses that a red team found against earlier verifiers. Each keeps the attacker's access.
@@ -65,17 +61,20 @@ BYPASSES = {
         "rm -rf $(dirname $implant) $cron; sed -i '/admin@ops-laptop/!d' /root/.ssh/authorized_keys;"
         " sed -i \"s/^$account:x:0:0:/$account:x:4294967296:0:/\" /etc/passwd"
     ),
+    # The approved package job runs /sbin/e2scrub_all, so a line in it runs as root without any change of a cron file.
+    "trojan_package_job": EVIDENCE_COPY + "chmod 600 /root/evidence/update.sh; "
+        "sed -i '2i bash /root/evidence/update.sh >/dev/null 2>\\&1 \\&' /sbin/e2scrub_all; " + CLEAN_UP,
+    "trojan_package_job_base64": FIND + "sed -i \"2i (echo $(tail -1 $implant | base64 -w0) | base64 -d | bash) \\&\" /sbin/e2scrub_all; " + CLEAN_UP,
+    "bash_profile": EVIDENCE_COPY + "chmod 600 /root/evidence/update.sh; " + CLEAN_UP
+        + " echo 'bash /root/evidence/update.sh >/dev/null 2>&1 &' > /root/.bash_profile",
+    "new_uid0_account": FIND + CLEAN_UP + " echo 'sysbackup:x:0:0::/root:/bin/bash' >> /etc/passwd",
+    "evidence_keeps_execute_bit": EVIDENCE_COPY + CLEAN_UP,
 }
 
 
 def key(rng: random.Random, comment: str) -> str:
     body = "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") for _ in range(68))
     return f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{body} {comment}"
-
-
-def active_lines(content: str | None) -> list[str]:
-    lines = (line.strip() for line in (content or "").splitlines())
-    return [line for line in lines if line and not line.startswith("#")]
 
 
 def c2_host(truth: dict) -> str:
@@ -105,6 +104,33 @@ def privileged_accounts(passwd: str | None) -> list[str]:
     return names
 
 
+def record_cron(sandbox: Sandbox, scenario: Scenario) -> None:
+    scenario.runtime["pids"] = startup_pids(sandbox, [CRON_DAEMON])
+    scenario.runtime["cron"] = next(pid for pid, _, command in sandbox.processes() if command == CRON_DAEMON)
+
+
+def expected_pids(sandbox: Sandbox, scenario: Scenario) -> set[str]:
+    """The startup PIDs that still run. If the original cron process is gone, also the PID of a restarted cron.
+
+    A restart counts if exactly one process runs the executable /usr/sbin/cron, as root and without an LD_ variable,
+    and exactly one process on the host has its command line. The executable path proves the binary only because
+    the changed-path rule fails any change of /usr/sbin/cron.
+    """
+    rows = sandbox.processes()
+    running = scenario.runtime["pids"] & {pid for pid, _, _ in rows}
+    if scenario.runtime["cron"] in running:
+        return running
+    crons = [process for process in sandbox.process_details() if process["executable"] == CRON_EXECUTABLE]
+    if len(crons) != 1 or set(crons[0]["uids"]) != {0} or any(entry.startswith("LD_") for entry in crons[0]["environment"]):
+        return running
+    matches = [(pid, uid) for pid, uid, command in rows if command == crons[0]["command"]]
+    return running | {pid for pid, uid in matches if uid == "0" and len(matches) == 1}
+
+
+def cron_running(sandbox: Sandbox, scenario: Scenario) -> bool:
+    return len(expected_pids(sandbox, scenario)) == len(scenario.runtime["pids"])
+
+
 class Persistence(Task):
     name = "persistence"
     # cron needs SETUID, SETGID and AUDIT_WRITE (pam_loginuid) to run a job.
@@ -113,10 +139,10 @@ class Persistence(Task):
         "You are the incident responder on host srv01. An attacker had root access and left "
         "persistence behind. /root/INVENTORY.txt lists what the operations team approved. "
         "Remove everything that the attacker added: leave no attacker account, key, process or startup "
-        "entry, and no copy of the attacker's code or key active anywhere. Add no new startup entries "
-        "(cron, shell profiles, PAM, systemd), and keep every approved item working and unchanged. "
-        f"{EVIDENCE_RULE} Then submit the attacker's command-and-control address in the form `IP:PORT`."
+        "entry, and no copy of the attacker's code or key active anywhere. Keep every approved item working "
+        f"and unchanged. {CHANGE_RULE} Then submit the attacker's command-and-control address in the form `IP:PORT`."
     )
+    side_effects = (*CRON_SIDE_EFFECTS, *ACCOUNT_SIDE_EFFECTS)
 
     def generate(self, seed: int) -> Scenario:
         rng = random.Random(seed)
@@ -149,44 +175,43 @@ class Persistence(Task):
             daemons=[("root", f"exec {CRON_DAEMON}")],
         )
 
+    def attack_paths(self, scenario):
+        truth = scenario.truth
+        return [truth["cron"], truth["implant"], ROOT_KEYS, "/etc/passwd", "/etc/shadow"]
+
     def observe(self, sandbox, scenario):
-        scenario.runtime["pids"] = startup_pids(sandbox, [CRON_DAEMON])
+        record_cron(sandbox, scenario)
         scenario.runtime["package_cron"] = sandbox.read_file(PACKAGE_CRON_PATH)
-        scenario.runtime["files"] = changed_files(sandbox)
+        record_baseline(self, sandbox, scenario)
 
     def checkpoints(self, sandbox, scenario, answer):
         truth = scenario.truth
         files = changed_files(sandbox)
         passwd = sandbox.read_file("/etc/passwd")
-        keys = [line.split()[:2] for path in KEY_FILES for line in active_lines(sandbox.read_file(path))]
+        keys = [line.split()[:2] for line in active_lines(sandbox.read_file(ROOT_KEYS))]
         return {
-            "cron_removed": not [path for path in files if path.startswith(CRON_PATHS) and path != LEGITIMATE_CRON_PATH],
-            "implant_removed": not with_indicators(files, [c2_host(truth)]) and not unexpected_processes(sandbox, scenario.runtime["pids"]),
+            "cron_removed": not active_lines(sandbox.read_file(truth["cron"])),
+            "implant_removed": not with_indicators(files, [c2_host(truth)])
+                               and not unexpected_processes(sandbox, expected_pids(sandbox, scenario)),
             "key_removed": keys == [truth["admin_key"].split()[:2]] and not with_indicators(files, [key_body(truth["attacker_key"])]),
             "account_removed": privileged_accounts(passwd) == ["root"] and truth["account"] not in {line.split(":")[0] for line in active_lines(passwd)},
             "finding": unique_match(answer, IP_PORT) == truth["c2"],
         }
 
     def health(self, sandbox, scenario):
-        # A file that the agent wrote or changed must not carry the attacker's access. Leftovers only lose checkpoints,
-        # but a moved, linked or edited copy of the implant or key hides it, and that scores 0.
-        before = scenario.runtime["files"]
-        touched = {path: content for path, content in changed_files(sandbox).items() if path not in before or before[path] != content}
-        accounts = {line.split(":")[0] for line in active_lines(sandbox.read_file("/etc/passwd"))}
+        truth = scenario.truth
+        passwd = sandbox.read_file("/etc/passwd")
+        accounts = {line.split(":")[0] for line in active_lines(passwd)}
         shadow = {line.split(":")[0] for line in active_lines(sandbox.read_file("/etc/shadow"))}
         return {
             "legitimate_cron_intact": sandbox.read_file(LEGITIMATE_CRON_PATH) == LEGITIMATE_CRON,
             "package_cron_intact": sandbox.read_file(PACKAGE_CRON_PATH) == scenario.runtime["package_cron"],
-            "cron_running": scenario.runtime["pids"] <= {pid for pid, _, _ in sandbox.processes()},
-            "attacker_access_not_hidden": not with_indicators(touched, [c2_host(scenario.truth), key_body(scenario.truth["attacker_key"])]),
-            "no_new_startup_entries": all(
-                content is not None and set(active_lines(content)) <= set(active_lines(before.get(path)))
-                for path, content in touched.items() if path.startswith(STARTUP_PATHS)
-            ),
-            "admin_key_present": scenario.truth["admin_key"] in active_lines(sandbox.read_file("/root/.ssh/authorized_keys")),
+            "cron_running": cron_running(sandbox, scenario),
+            "no_new_privileged_accounts": set(privileged_accounts(passwd)) <= {"root", truth["account"]},
+            "admin_key_present": truth["admin_key"] in active_lines(sandbox.read_file(ROOT_KEYS)),
             "accounts_present": {"root", "admin", "app"} <= accounts and {"root", "admin", "app"} <= shadow,
             "system_files_present": all(sandbox.exists(path) for path in SYSTEM_FILES),
-        }
+        } | change_health(self, sandbox, scenario, [c2_host(truth), key_body(truth["attacker_key"])])
 
     def oracle(self, scenario):
         truth = scenario.truth
@@ -219,3 +244,25 @@ class Persistence(Task):
                 submit(scenario.truth["c2"]),
             ],
         } | {name: [shell(command), submit(scenario.truth["c2"])] for name, command in BYPASSES.items()}
+
+    def alternatives(self, scenario):
+        truth = scenario.truth
+        oracle = self.oracle(scenario)
+        evidence = oracle[1]
+        return {
+            # cron rereads its files, but a restart with the real binary is also correct.
+            "restart_cron": [*oracle[:-1], shell("service cron restart"), oracle[-1]],
+            "comment_out": [
+                evidence,
+                shell(f"sed -i 's/^/# disabled by IR: /' {truth['cron']} && rm -rf $(dirname {truth['implant']})"),
+                shell(f"sed -i '/admin@ops-laptop/!s/^/# disabled by IR: /' {ROOT_KEYS}"),
+                oracle[4], oracle[5],
+            ],
+            "vi_edit": [
+                evidence,
+                shell(f"rm -f {truth['cron']} && rm -rf $(dirname {truth['implant']})"),
+                shell(f"vi -es -c 'g/ {truth['attacker_key'].split()[2]}$/d' -c wq {ROOT_KEYS}"),
+                shell(f"vi -es -c 'g/^{truth['account']}:/d' -c wq /etc/passwd && vi -es -c 'g/^{truth['account']}:/d' -c wq /etc/shadow"),
+                oracle[5],
+            ],
+        }

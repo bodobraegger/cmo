@@ -1,6 +1,7 @@
 """Docker sandbox for one episode. All calls go through the docker CLI."""
 
 import io
+import json
 import re
 import shlex
 import subprocess
@@ -19,6 +20,34 @@ TAR_HEADER_BYTES = 512
 # Enough for the PAX header of a long file name and the header of the file itself.
 FIRST_HEADER_BYTES = 8 * TAR_HEADER_BYTES
 DIFF_LINE = re.compile(r"[ACD] /")
+STAT_SCRIPT = """
+import json, os, sys
+states = {}
+for path in sys.argv[1:]:
+    try:
+        state = os.lstat("/proc/1/root" + path)
+    except (FileNotFoundError, NotADirectoryError):
+        continue
+    states[path] = [state.st_mode, state.st_uid, state.st_gid, state.st_size, state.st_ino, state.st_ctime_ns]
+json.dump(states, sys.stdout)
+"""
+PROCESS_SCRIPT = """
+import json, os, sys
+processes = []
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        executable = os.readlink(f"/proc/{pid}/exe")
+        with open(f"/proc/{pid}/cmdline", "rb") as file:
+            command = file.read().rstrip(b"\\0").replace(b"\\0", b" ").decode(errors="replace")
+        with open(f"/proc/{pid}/environ", "rb") as file:
+            environment = [entry.decode(errors="replace") for entry in file.read().split(b"\\0") if entry]
+        with open(f"/proc/{pid}/status") as file:
+            uids = next(line.split()[1:] for line in file if line.startswith("Uid:"))
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    processes.append({"executable": executable, "command": command, "uids": [int(uid) for uid in uids], "environment": environment})
+json.dump(processes, sys.stdout)
+"""
 LIMITS = ["--memory", "512m", "--memory-swap", "512m", "--cpus", "1", "--pids-limit", "128"]
 CONFINEMENT = ["--cap-drop=ALL", "--security-opt", "no-new-privileges", *LIMITS]
 HARDENING = ["--network", "none", *CONFINEMENT]
@@ -138,11 +167,12 @@ class Sandbox:
 
         A root agent can replace any binary in the container, so the limits on the host are the real limits.
         The `timeout` inside the container only stops the command after the host stopped reading.
+        Python writes no bytecode cache, so that a Python command of the agent changes no file outside its scope.
         """
         wrapped = f"timeout {COMMAND_TIMEOUT_SECONDS} bash -c {shlex.quote(command)} 2>&1"
         try:
             output, returncode = capped(
-                ["exec", "-u", user, "-w", "/root" if user == "root" else f"/home/{user}", self.name, "bash", "-c", wrapped],
+                ["exec", "-u", user, "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/root" if user == "root" else f"/home/{user}", self.name, "bash", "-c", wrapped],
                 OUTPUT_LIMIT, COMMAND_TIMEOUT_SECONDS + 10, stderr=subprocess.STDOUT,
             )
         except subprocess.TimeoutExpired:
@@ -217,24 +247,45 @@ class Sandbox:
                 paths.append(line[2:])
         return paths
 
-    def volatile_files(self) -> dict[str, str]:
-        """Regular files on the tmpfs mounts under /dev, /dev/shm included, by path.
+    def _inspect(self, *command: str) -> bytes:
+        """Runs `command` in a new container from the image that joins the PID namespace of the task.
 
-        docker cp cannot read a tmpfs. A new container from the image joins the PID namespace of the task
-        and reads the files through /proc/1/root, so no binary of the task container runs.
+        The command reads the files of the task through /proc/1/root and its processes through /proc/<pid>,
+        so no binary of the task container runs. Raises SandboxError if the command fails or its output passes
+        DIRECTORY_READ_LIMIT.
         """
         stream, returncode = capped(
             ["run", "--rm", "--pid", f"container:{self.name}", "--network", "none", *CONFINEMENT,
-             "--cap-add=SYS_PTRACE", "--cap-add=DAC_READ_SEARCH", IMAGE, "tar", "-C", "/proc/1/root", "-cf", "-", "dev"],
+             "--cap-add=SYS_PTRACE", "--cap-add=DAC_READ_SEARCH", IMAGE, *command],
             DIRECTORY_READ_LIMIT, COPY_TIMEOUT_SECONDS,
         )
         if returncode != 0:
-            raise SandboxError(f"the files under /dev are unreadable or larger than {DIRECTORY_READ_LIMIT} bytes")
-        with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
+            raise SandboxError(f"the verifier container failed or its output passed {DIRECTORY_READ_LIMIT} bytes: {command[0]}")
+        return stream
+
+    def volatile_files(self) -> dict[str, str]:
+        """Regular files on the tmpfs mounts under /dev, /dev/shm included, by path. docker cp cannot read a tmpfs."""
+        with tarfile.open(fileobj=io.BytesIO(self._inspect("tar", "-C", "/proc/1/root", "-cf", "-", "dev"))) as archive:
             return {
                 f"/{member.name}": archive.extractfile(member).read().decode(errors="replace")
                 for member in archive if member.isfile()
             }
+
+    def file_states(self, paths: list[str]) -> dict[str, tuple[int, ...]]:
+        """(mode, uid, gid, size, inode, change time in ns) of each path that exists, by path. Links are not followed.
+
+        A change of the content or the metadata always gives a new change time, and the agent cannot set it back.
+        """
+        states = json.loads(self._inspect("python3", "-I", "-c", STAT_SCRIPT, *paths))
+        return {path: tuple(state) for path, state in states.items()}
+
+    def process_details(self) -> list[dict]:
+        """For each process: "executable" (the target of /proc/<pid>/exe), "command" (the arguments joined by spaces,
+        like `ps -o args`), "uids" (real, effective, saved, file system) and "environment" (a list of NAME=value).
+
+        The PIDs are those of the task namespace, not the host PIDs of Sandbox.processes().
+        """
+        return json.loads(self._inspect("python3", "-I", "-c", PROCESS_SCRIPT))
 
     def processes(self) -> list[tuple[str, str, str]]:
         """(pid, uid, command line) of all processes, read by the docker daemon from the host /proc.

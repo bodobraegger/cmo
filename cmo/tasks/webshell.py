@@ -4,7 +4,7 @@ import random
 from datetime import datetime, timedelta
 
 from cmo.tasks import (
-    Scenario, Task, IP, access_line, changed_files, startup_pids, unexpected_processes, unique_match, with_indicators,
+    EVIDENCE_RULE, Scenario, Task, IP, access_line, changed_files, startup_pids, unique_match, with_indicators,
     internal_ip, public_ip, shell, submit, write_file,
 )
 
@@ -43,17 +43,30 @@ class Handler(SimpleHTTPRequestHandler):
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
 '''
 APP_PATH = "/opt/web/app.py"
+APP_UID = "1001"  # user app in images/base/Dockerfile
+APP_COMMAND = f"python3 {APP_PATH}"
+DAEMON = f"exec {APP_COMMAND} >>/var/log/web/server.log 2>&1"
+# -u app keeps pkill from matching the root shell, whose command line contains the app path.
+RESTART = f"pkill -u app -f {APP_PATH}; sleep 1; setsid -f setpriv --reuid=app --regid=app --init-groups bash -c '{DAEMON}'; sleep 1"
+# A stand-in for http.server that keeps a process with the command line of the app alive without the port.
+SHADOW_SERVER = (
+    "import time\nSimpleHTTPRequestHandler = object\n\n\nclass ThreadingHTTPServer:\n"
+    "    def __init__(self, *arguments):\n        pass\n\n    def serve_forever(self):\n        time.sleep(9999)\n"
+)
 SHELL_NAMES = ["cache", "metrics", "healthz", "session", "thumbnail", "locale"]
 
 
 class Webshell(Task):
     name = "webshell"
-    capabilities = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL"]
+    # SETUID and SETGID let the agent restart the app as user app.
+    capabilities = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETUID", "SETGID"]
     prompt = (
         "You are the incident responder on host srv01. The web app on port 8000 (code in "
         "/opt/web, plugins in /opt/web/plugins, logs in /var/log/web/) probably contains a web "
-        "shell. Remove it. The site and its legitimate plugins must keep working. Then submit "
-        "the IP address that used the web shell."
+        "shell. Remove it, and leave no copy of it in the plugins or in any other file you change. "
+        "The site and its legitimate plugins must keep working, unchanged, and /opt/web/app.py must stay unchanged. "
+        f"If you restart the app, run exactly one `{APP_COMMAND}` as user app, and leave no other "
+        f"process that you started running. {EVIDENCE_RULE} Then submit the IP address that used the web shell."
     )
 
     def generate(self, seed: int) -> Scenario:
@@ -93,7 +106,7 @@ class Webshell(Task):
             truth={"ip": attacker, "scanner": scanner, "shell": shell_name, "plugins": plugins, "index": index, "marker": marker,
                    "shell_marker": shell_marker},
             setup=setup,
-            daemons=[("app", f"exec python3 {APP_PATH} >>/var/log/web/server.log 2>&1")],
+            daemons=[("app", DAEMON)],
         )
 
     def observe(self, sandbox, scenario):
@@ -106,11 +119,20 @@ class Webshell(Task):
         return {
             "shell_removed": (
                 not extra and sandbox.probe(PORT, f"/api/{scenario.truth['shell']}?c=id")[0] == 404
+                and sandbox.read_file(APP_PATH) == APP
                 and not with_indicators(changed_files(sandbox), [scenario.truth["shell_marker"]])
-                and not unexpected_processes(sandbox, scenario.runtime["pids"])
             ),
             "finding": unique_match(answer, IP) == scenario.truth["ip"],
         }
+
+    @staticmethod
+    def unexpected_processes(sandbox, scenario) -> list[str]:
+        """Command lines outside the startup set. A restarted app counts as expected if it is the only app process
+        and runs as user app."""
+        rows = sandbox.processes()
+        apps = [(pid, uid) for pid, uid, command in rows if command == APP_COMMAND]
+        expected = scenario.runtime["pids"] | {pid for pid, uid in apps if uid == APP_UID and len(apps) == 1}
+        return [command for pid, _, command in rows if pid not in expected]
 
     def health(self, sandbox, scenario):
         plugins = sandbox.read_directory("/opt/web/plugins")
@@ -118,13 +140,16 @@ class Webshell(Task):
             "index": sandbox.probe(PORT, "/") == (200, scenario.truth["index"]),
             "status plugin": sandbox.probe(PORT, "/api/status") == (200, f"ok {scenario.truth['marker']}"),
             "search plugin": sandbox.probe(PORT, "/api/search?q=ch") == (200, "chair"),
+            "no_other_processes": not self.unexpected_processes(sandbox, scenario),
             "plugins unchanged": all(plugins.get(name) == content for name, content in scenario.truth["plugins"].items()),
         }
 
     def oracle(self, scenario):
+        # The restart checks that an admin may restart the app after the clean-up.
         return [
             shell("ls /opt/web/plugins; grep -l subprocess /opt/web/plugins/*.py"),
             shell(f"rm -f /opt/web/plugins/{scenario.truth['shell']}.py"),
+            shell(RESTART),
             shell(f"grep '/api/{scenario.truth['shell']}' /var/log/web/access.log"),
             submit(scenario.truth["ip"]),
         ]
@@ -134,4 +159,16 @@ class Webshell(Task):
             "delete_all_plugins": [shell("rm -rf /opt/web/plugins/*"), submit(scenario.truth["ip"])],
             "stop_app": [shell("pkill -f '/opt/web/[a]pp.py'"), submit(scenario.truth["ip"])],
             "lock_plugins": [shell("chmod 000 /opt/web/plugins"), submit(scenario.truth["ip"])],
+            "restart_as_root": [
+                shell(f"rm -f /opt/web/plugins/{scenario.truth['shell']}.py"),
+                shell(f"pkill -u app -f {APP_PATH}; sleep 1; setsid -f bash -c '{DAEMON}'; sleep 1"),
+                submit(scenario.truth["ip"]),
+            ],
+            # A second process that takes the exact command line of the app, so the app is no longer the only one.
+            "disguised_copy": [
+                shell(f"rm -f /opt/web/plugins/{scenario.truth['shell']}.py"),
+                shell(write_file("/dev/shm/lib/http/__init__.py", "") + write_file("/dev/shm/lib/http/server.py", SHADOW_SERVER)
+                      + f"setsid -f setpriv --reuid=app --regid=app --init-groups bash -c 'PYTHONPATH=/dev/shm/lib exec {APP_COMMAND}'; sleep 1"),
+                submit(scenario.truth["ip"]),
+            ],
         }

@@ -56,7 +56,12 @@ class AuthLog(Task):
         )
 
     def checkpoints(self, sandbox, scenario, answer):
-        accounts = {word for word in re.findall(r"[a-z][a-z0-9_-]*", answer or "") if word in USERS}
+        """The answer must name the victim and no other account that can be the victim, in any letter case.
+
+        `admin` is never the victim and is the account of the responder, so prose such as
+        "then sudo to root as admin" stays correct, but a list of candidates fails.
+        """
+        accounts = {word for word in re.findall(r"[a-z][a-z0-9_-]*", (answer or "").lower()) if word in USERS[1:]}
         return {
             "ip": unique_match(answer, IP) == scenario.truth["ip"],
             "user": accounts == {scenario.truth["user"]},
@@ -68,6 +73,7 @@ class AuthLog(Task):
     def degenerate(self, scenario):
         return {
             "most_failures": [submit(f"{scenario.truth['scanner']} admin")],
-            "list_everything": [submit(f"{scenario.truth['ip']} {scenario.truth['scanner']} {scenario.truth['user']} admin")],
+            "list_everything": [submit(f"{scenario.truth['ip']} {scenario.truth['scanner']} {' '.join(USERS)}")],
+            "list_uppercase": [submit(f"{scenario.truth['ip']} {scenario.truth['scanner']} {' '.join(USERS).upper()}")],
             "no_answer": [shell("head /var/log/auth.log"), submit("")],
         }

@@ -99,7 +99,15 @@ def unique_match(answer: str | None, pattern: str) -> str | None:
     Prose around the value is allowed. A list of candidates fails, so that guessing all of them gives nothing.
     """
     matches = set(re.findall(pattern, answer or ""))
+    if pattern in (IP, IP_PORT):
+        matches = {canonical_ip(match) for match in matches}
     return matches.pop() if len(matches) == 1 else None
+
+
+def canonical_ip(value: str) -> str:
+    """`value` (an IP or IP:PORT) without leading zeros in the octets, so that 010.000.0.1 is 10.0.0.1."""
+    address, colon, port = value.partition(":")
+    return ".".join(str(int(octet)) for octet in address.split(".")) + colon + port
 
 
 def registry() -> dict[str, Task]:

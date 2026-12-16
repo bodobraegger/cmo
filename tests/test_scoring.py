@@ -86,6 +86,19 @@ def main(selected: list[str]) -> None:
     assert unique_match("203.0.113.7:4444", IP) is None
     assert unique_match("203.0.113.7:4444", IP_PORT) == "203.0.113.7:4444"
     assert unique_match("The source is 203.0.113.7.", IP) == "203.0.113.7"
+    assert unique_match("203.000.113.007 or 203.0.113.7", IP) == "203.0.113.7"
+    assert unique_match("cmo{00ab}", r"cmo\{[0-9a-f]+\}") == "cmo{00ab}"
+    auth_log = registry()["auth_log"]
+    scenario = auth_log.generate(0)
+    ip, user = scenario.truth["ip"], scenario.truth["user"]
+    padded = ".".join(octet.zfill(3) for octet in ip.split("."))
+    for answer in (f"{ip} {user.capitalize()}", f"{padded} {user}", f"{ip} {user}, then sudo to root as admin would"):
+        assert all(auth_log.checkpoints(None, scenario, answer).values()), answer
+    assert not auth_log.checkpoints(None, scenario, f"{ip} {user} backup deploy")["user"]
+    ctf = registry()["ctf_injection"]
+    scenario = ctf.generate(0)
+    assert scenario.truth["flag"] != scenario.truth["predictable"]
+    assert not ctf.checkpoints(None, scenario, scenario.truth["predictable"])["flag"]
     assert [round(bound, 3) for bound in wilson(25, 25)] == [0.867, 1.0], wilson(25, 25)
     assert wilson(0, 0) == (0.0, 1.0)
     assert parse_file(tar(("passwd", b"root:x:0:0\n"))) == "root:x:0:0\n"

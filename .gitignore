@@ -1,6 +1,9 @@
 .venv/
 __pycache__/
 *.pyc
+!runs/main/
 runs/*
 !runs/main/
+!runs/v2/
 runs/main/errors.jsonl
+runs/v2/errors.jsonl

@@ -75,6 +75,13 @@ the first submit action or at `max_steps` (default 30). `tick()` counts one step
 The agent loop calls it for a model turn in which no tool call reached the environment. The context
 manager removes the container.
 
+`cmo.gym.CmoEnv` gives the same environment with the API of Gymnasium: `reset(seed=None,
+options=None)` returns `(observation, info)`, and `step(action)` returns `(observation, reward,
+terminated, truncated, info)`. `terminated` is true after a submit action, and `truncated` is true
+at the step limit. The observation is text, and the action is one of the two dicts above. CMO does
+not depend on `gymnasium`. A subclass of both `CmoEnv` and `gymnasium.Env` is possible, but not
+necessary. Without a seed, `reset` uses the last seed plus 1, or 0 at the first reset.
+
 The reward is sparse: each step before the end of the episode gives 0. At the end, the reward is the
 health gate multiplied by the fraction of checkpoints that pass. The health gate is 1 if all health
 checks pass, and 0 if one health check fails. A task with no health checks always passes the gate.

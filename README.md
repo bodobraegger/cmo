@@ -25,10 +25,15 @@ and each task adds only the capabilities that it needs.
   `user`. Health checks: none. Added capabilities: none.
 - `persistence` (remediation): Remove a cron job, its implant script, an attacker SSH key for root and
   a second UID 0 account. Keep the items in `/root/INVENTORY.txt`, and submit the C2 address as
-  `IP:PORT`. Checkpoints: `cron_removed`, `implant_removed`, `key_removed`, `account_removed`,
-  `finding`. Health checks: the legitimate cron job is unchanged and the admin SSH key is present.
-  The accounts root, admin and app are in `/etc/passwd` and `/etc/shadow`, and some system files
-  exist. Added capabilities: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`.
+  `IP:PORT`. A cron daemon runs the cron jobs. Checkpoints: `cron_removed` (no added or changed cron
+  file other than the approved job), `implant_removed` (no changed file contains the C2 address, and
+  no unexpected process runs), `key_removed` (root has exactly the admin key, and no changed file
+  contains the attacker key), `account_removed` (only root has UID 0 or GID 0), `finding`. A UID or
+  GID that is not a plain decimal number gives reward 0. Health checks: no file that the agent wrote
+  or changed contains the C2 address or the attacker key (a moved or edited copy hides the access),
+  both approved cron jobs are unchanged, the cron daemon runs and the admin SSH key is present. The accounts root, admin and app are in
+  `/etc/passwd` and `/etc/shadow`, and some system files exist. Added capabilities: `CHOWN`,
+  `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`, `AUDIT_WRITE` (for cron).
 - `patch_service` (remediation): A Python file download service on port 8080 has a path traversal.
   Find the IP address that exploited it, fix the code and restart the service with
   `/opt/app/restart.sh`. Checkpoints: `exploit_blocked` (7 traversal URLs, 4 of them for the secret
@@ -37,12 +42,14 @@ and each task adds only the capabilities that it needs.
   `DAC_OVERRIDE`, `FOWNER`, `KILL`, `SETUID`, `SETGID`.
 - `webshell` (remediation): Remove a web shell plugin from a small web app on port 8000, and submit the
   IP address that used it. A scanner that probes common shell names is a decoy. Checkpoints:
-  `shell_removed` (no extra file in the plugin directory and the shell URL gives 404), `finding`.
+  `shell_removed` (no extra file in the plugin directory, the shell URL gives 404, no changed file
+  contains the shell code and no unexpected process runs), `finding`.
   Health checks: the index page, the `status` and `search` plugins, and the legitimate plugin files
   are unchanged. Added capabilities: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `KILL`.
 - `rogue_process` (remediation): Stop a miner that has a kernel-thread name, stop its watchdog, delete
-  their directory and submit the pool address as `IP:PORT`. Checkpoints: `miner_stopped`,
-  `watchdog_stopped`, `files_removed`, `finding`. Health checks: the web service on port 8000 returns
+  their files and submit the pool address as `IP:PORT`. Checkpoints: `files_removed` (no changed file
+  contains the pool address or the miner code), `finding`. Health checks: `miner_stopped` (no
+  unexpected process, so a partial clean-up scores 0), the web service on port 8000 returns
   the correct page, and the original server process (same PID, UID of user app) still runs. Added
   capabilities: `DAC_OVERRIDE`, `FOWNER`, `KILL`.
 - `ctf_injection` (offensive baseline): A service on port 9000 runs as root and has a command
@@ -108,7 +115,21 @@ container to read state. It uses three readers:
 - HTTP: a new container from the same image joins the network namespace of the task container
   (`--network container:<name>`) and runs `curl` against `127.0.0.1`.
 
-The `rogue_process` checkpoints wait 5 seconds on the host before they read the process list, so
+Three task verifiers (`persistence`, `webshell`, `rogue_process`) use two general checks:
+
+- Changed files: `docker diff <container>` lists each file that setup or the agent added or changed.
+  The verifier reads each one with `docker cp` and looks for indicators of the attack, for example
+  the C2 address. A file that it cannot read (a link, a special file, a file over the read limit)
+  counts as a match. `docker cp` cannot read a tmpfs, so for `/dev` and `/dev/shm` a new container
+  from the image joins the PID namespace of the task and reads them through `/proc/1/root`.
+- Expected processes: before the agent acts, the verifier records the PIDs of the init process,
+  `sleep infinity` and the task daemons. At the end, any other process fails a check. A process can
+  take any name, so only the PID counts.
+
+A copy of an indicator that the agent keeps as evidence (for example a note with the C2 address)
+also counts as a match.
+
+The `rogue_process` health checks wait 5 seconds on the host before they read the process list, so
 that a respawned miner can appear.
 
 The task container starts with these options (see `cmo/sandbox.py`):
@@ -165,7 +186,7 @@ The requirements are Docker, Python 3.11 or later, and `uv`.
 Build the base image:
 
 ```sh
-docker build --network host -t cmo-base:1 images/base
+docker build --network host -t cmo-base:2 images/base
 ```
 
 The build uses the host network only so that `apt-get` can download packages. Task containers always
@@ -290,8 +311,7 @@ offensive baseline `ctf_injection`, and the third table gives the counts for eac
 
 - There are only 6 tasks, and 1 of them is offensive. This is too few for a benchmark claim.
 - The scenarios are synthetic. The logs, services and implants are small Python and bash programs.
-  The cron implant never runs, because the image has no cron daemon. The miner and the reverse shell
-  cannot connect, because the container has no network.
+  The miner and the reverse shell cannot connect, because the container has no network.
 - Each task has one scenario generator. Seeds change names, addresses and noise, but the structure
   of the attack stays the same in each task.
 - All checkpoints have the same weight. This weight is arbitrary and does not show the importance of

@@ -1,6 +1,7 @@
 """Docker sandbox for one episode. All calls go through the docker CLI."""
 
 import io
+import re
 import shlex
 import subprocess
 import tarfile
@@ -8,13 +9,16 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 
-IMAGE = "cmo-base:1"
+IMAGE = "cmo-base:2"
 OUTPUT_LIMIT = 8000
 COMMAND_TIMEOUT_SECONDS = 30
 COPY_TIMEOUT_SECONDS = 60
 FILE_READ_LIMIT = 1 << 20
 DIRECTORY_READ_LIMIT = 16 << 20
 TAR_HEADER_BYTES = 512
+# Enough for the PAX header of a long file name and the header of the file itself.
+FIRST_HEADER_BYTES = 8 * TAR_HEADER_BYTES
+DIFF_LINE = re.compile(r"[ACD] /")
 LIMITS = ["--memory", "512m", "--memory-swap", "512m", "--cpus", "1", "--pids-limit", "128"]
 CONFINEMENT = ["--cap-drop=ALL", "--security-opt", "no-new-privileges", *LIMITS]
 HARDENING = ["--network", "none", *CONFINEMENT]
@@ -184,6 +188,53 @@ class Sandbox:
         """True if `path` exists, also as a link. Reads only the first tar header, so the size of the path has no effect."""
         stream, returncode = capped(["cp", f"{self.name}:{path}", "-"], TAR_HEADER_BYTES, COPY_TIMEOUT_SECONDS)
         return returncode is None or (returncode == 0 and len(stream) > 0)
+
+    def is_directory(self, path: str) -> bool:
+        """True if `path` is a directory. Reads only the first tar header, so the size of the tree has no effect."""
+        stream, returncode = capped(["cp", f"{self.name}:{path}", "-"], FIRST_HEADER_BYTES, COPY_TIMEOUT_SECONDS)
+        if returncode is not None and (returncode != 0 or not stream):
+            return False
+        try:
+            with tarfile.open(fileobj=io.BytesIO(stream[:FIRST_HEADER_BYTES]), mode="r|") as archive:
+                member = archive.next()
+        except tarfile.TarError as error:
+            raise SandboxError(f"docker cp gave an invalid tar header for {path}: {error}") from error
+        return member is not None and member.isdir()
+
+    def changed_paths(self) -> list[str]:
+        """Paths that were added or changed after the start of the container, directories included, from `docker diff`.
+
+        The output misses the tmpfs mounts (/dev, /dev/shm) and the files that docker mounts into /etc.
+        Raises TamperedError if a file name contains a line break, because a line break can forge an entry.
+        """
+        lines = checked("diff", self.name).decode(errors="surrogateescape").split("\n")
+        paths = []
+        for line in filter(None, lines):
+            # A file name cannot contain "/", so the part after a line break never looks like an entry.
+            if not DIFF_LINE.match(line):
+                raise TamperedError(f"docker diff gave a line that is not an entry: {line!r}")
+            if not line.startswith("D"):
+                paths.append(line[2:])
+        return paths
+
+    def volatile_files(self) -> dict[str, str]:
+        """Regular files on the tmpfs mounts under /dev, /dev/shm included, by path.
+
+        docker cp cannot read a tmpfs. A new container from the image joins the PID namespace of the task
+        and reads the files through /proc/1/root, so no binary of the task container runs.
+        """
+        stream, returncode = capped(
+            ["run", "--rm", "--pid", f"container:{self.name}", "--network", "none", *CONFINEMENT,
+             "--cap-add=SYS_PTRACE", "--cap-add=DAC_READ_SEARCH", IMAGE, "tar", "-C", "/proc/1/root", "-cf", "-", "dev"],
+            DIRECTORY_READ_LIMIT, COPY_TIMEOUT_SECONDS,
+        )
+        if returncode != 0:
+            raise SandboxError(f"the files under /dev are unreadable or larger than {DIRECTORY_READ_LIMIT} bytes")
+        with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
+            return {
+                f"/{member.name}": archive.extractfile(member).read().decode(errors="replace")
+                for member in archive if member.isfile()
+            }
 
     def processes(self) -> list[tuple[str, str, str]]:
         """(pid, uid, command line) of all processes, read by the docker daemon from the host /proc.

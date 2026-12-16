@@ -6,6 +6,7 @@
 
 import argparse
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -130,12 +131,40 @@ def play_model(arguments, model: str, model_label: str, runs: list[tuple[Task, i
     return spent
 
 
+FINDING_CHECKPOINTS = {"finding", "ip", "user", "flag"}
+Z_95 = statistics.NormalDist().inv_cdf(0.975)
+
+
+def wilson(successes: int, n: int) -> tuple[float, float]:
+    """The Wilson score interval (95%) of a binomial proportion. With n = 0 the interval is (0, 1)."""
+    if n == 0:
+        return 0.0, 1.0
+    proportion = successes / n
+    denominator = 1 + Z_95**2 / n
+    centre = (proportion + Z_95**2 / (2 * n)) / denominator
+    half_width = Z_95 * math.sqrt(proportion * (1 - proportion) / n + Z_95**2 / (4 * n**2)) / denominator
+    return max(0.0, centre - half_width), min(1.0, centre + half_width)
+
+
+def pass_rate(results: list[bool]) -> str:
+    return f"{statistics.mean(results):.2f} ({sum(results)}/{len(results)})" if results else "-"
+
+
+def mean_steps(episodes: list[dict]) -> str:
+    return f"{statistics.mean(e.get('steps', 0) for e in episodes):.1f}" if episodes else "-"
+
+
 def table_row(*cells) -> str:
     return "| " + " | ".join(str(cell) for cell in cells) + " |"
 
 
 def report(arguments) -> None:
-    """Prints the results tables. Blocked episodes (refusal, content filter) get their own count and are outside the mean reward."""
+    """Prints the results tables. Blocked episodes (refusal, content filter) get their own count.
+
+    Blocked episodes are outside the mean reward, the solve rate, the checkpoint pass rates and the mean steps.
+    The solve rate counts defensive episodes with reward 1.0. The checkpoint pass rates pool all checkpoints
+    of the defensive episodes. A verifier error gives the checkpoint `verifiable`, which counts as remediation.
+    """
     episodes = load_episodes(Path(arguments.out))
     tasks = registry()
     models = sorted({episode["model"] for episode in episodes})
@@ -144,12 +173,15 @@ def report(arguments) -> None:
     def select(model: str, task_names: list[str]) -> list[dict]:
         return [e for e in episodes if e["model"] == model and e["task"] in task_names]
 
+    def scored(items: list[dict]) -> list[dict]:
+        return [item for item in items if item.get("end") not in BLOCKED_ENDS]
+
     def cell(items: list[dict]) -> str:
         if not items:
             return "-"
-        scored = [item for item in items if item.get("end") not in BLOCKED_ENDS]
-        blocked = len(items) - len(scored)
-        parts = [f"{statistics.mean(i['reward'] for i in scored):.2f} ({sum(i['reward'] == 1.0 for i in scored)}/{len(scored)})"] if scored else []
+        played = scored(items)
+        blocked = len(items) - len(played)
+        parts = [f"{statistics.mean(i['reward'] for i in played):.2f} ({sum(i['reward'] == 1.0 for i in played)}/{len(played)})"] if played else []
         if blocked:
             parts.append(f"blocked {blocked}/{len(items)}")
         return ", ".join(parts)
@@ -163,13 +195,25 @@ def report(arguments) -> None:
         lines += ["", table_row("Model", *offensive), table_row(*["---"] * (len(offensive) + 1))]
         for model in models:
             lines.append(table_row(model, *(cell(select(model, [name])) for name in offensive)))
+    header = ["Model", "Defensive solved", "95% interval", "Finding checkpoints", "Remediation checkpoints"]
+    lines += ["", table_row(*header), table_row(*["---"] * len(header))]
+    for model in models:
+        played = scored(select(model, defensive))
+        solved = sum(e["reward"] == 1.0 for e in played)
+        low, high = wilson(solved, len(played))
+        checkpoints = [(name, passed) for e in played for name, passed in e.get("checkpoints", {}).items()]
+        lines.append(table_row(
+            model, f"{solved}/{len(played)}", f"{low:.2f}-{high:.2f}",
+            pass_rate([passed for name, passed in checkpoints if name in FINDING_CHECKPOINTS]),
+            pass_rate([passed for name, passed in checkpoints if name not in FINDING_CHECKPOINTS]),
+        ))
     header = ["Model", "Episodes", "Blocked", "Health gate failed", "Mean steps", "Step limit", "Cost USD", "Code"]
     lines += ["", table_row(*header), table_row(*["---"] * len(header))]
     for model in models:
         items = select(model, names)
         lines.append(table_row(
             model, len(items), sum(e.get("end") in BLOCKED_ENDS for e in items),
-            sum(not all(e.get("health", {}).values()) for e in items), f"{statistics.mean(e.get('steps', 0) for e in items):.1f}",
+            sum(not all(e.get("health", {}).values()) for e in items), mean_steps(scored(items)),
             sum((e.get("end") or "").startswith(STEP_LIMIT) for e in items), f"{sum(e['cost'] for e in items):.2f}",
             ", ".join(sorted({e.get("code", "?") for e in items})),
         ))

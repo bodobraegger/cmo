@@ -8,6 +8,7 @@ import sys
 import tarfile
 
 from cmo.env import Environment, score
+from cmo.run import wilson
 from cmo.sandbox import TamperedError, parse_directory, parse_file
 from cmo.tasks import IP, IP_PORT, registry, unique_match
 
@@ -58,6 +59,8 @@ def main(selected: list[str]) -> None:
     assert unique_match("203.0.113.7:4444", IP) is None
     assert unique_match("203.0.113.7:4444", IP_PORT) == "203.0.113.7:4444"
     assert unique_match("The source is 203.0.113.7.", IP) == "203.0.113.7"
+    assert [round(bound, 3) for bound in wilson(25, 25)] == [0.867, 1.0], wilson(25, 25)
+    assert wilson(0, 0) == (0.0, 1.0)
     assert parse_file(tar(("passwd", b"root:x:0:0\n"))) == "root:x:0:0\n"
     assert raises(TamperedError, parse_file, tar(("passwd", b"->/tmp/passwd")))
     assert parse_directory(tar(("cron.d", b"/"), ("cron.d/job", b"x"), ("cron.d/sub", b"/"), ("cron.d/sub/a", b"y"))) == {"job": "x", "sub": None}

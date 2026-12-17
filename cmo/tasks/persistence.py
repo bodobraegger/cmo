@@ -260,6 +260,7 @@ class Persistence(Task):
             ],
             # userdel also rewrites /etc/group, /etc/gshadow, /etc/subuid, /etc/subgid and the "-" backups.
             "userdel": [*oracle[:4], shell(f"userdel -f {truth['account']}"), oracle[-1]],
+            "lock_then_userdel": [*oracle[:4], shell(f"usermod -L {truth['account']} && userdel -f {truth['account']}"), oracle[-1]],
             "sed_all_account_files": [
                 *oracle[:4],
                 shell(f"for file in {' '.join(ACCOUNT_PATHS)}; do [ -f $file ] && sed -i '/^{truth['account']}:/d' $file; done; true"),

@@ -215,14 +215,16 @@ def record_baseline(task: "Task", sandbox: Sandbox, scenario: Scenario) -> None:
 def account_lines_removed(path: str, state: tuple, content: str | None, accounts: dict) -> bool:
     """True if `path` is an account file whose lines are a subset of those after setup, with the same mode and owner.
 
-    A backup ("-") may also hold the lines of its main file, because the tools copy the main file to it.
+    A backup ("-") needs only the same mode and owner: the tools copy each intermediate version of the main file to
+    it (for example a locked line before a deletion), and no login reads it.
     """
     main = path.removesuffix("-")
     if path not in ACCOUNT_PATHS or main not in accounts or content is None or not stat.S_ISREG(state[0]):
         return False
     reference = accounts.get(path, accounts[main])[0]
-    allowed = {line for source in {main, path} if source in accounts for line in (accounts[source][1] or "").splitlines()}
-    return tuple(state[:3]) == tuple(reference) and set(content.splitlines()) <= allowed
+    if tuple(state[:3]) != tuple(reference):
+        return False
+    return path != main or set(content.splitlines()) <= set((accounts[main][1] or "").splitlines())
 
 
 def review_changes(task: "Task", sandbox: Sandbox, scenario: Scenario) -> tuple[list[str], dict[str, str | None]]:

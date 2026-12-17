@@ -13,7 +13,7 @@ from cmo.tasks import (
     shell, submit, sudo_rules, unexpected_processes, unique_match, with_indicators, write_file,
 )
 from cmo.tasks.persistence import (
-    ACCOUNT_SIDE_EFFECTS, CRON_DAEMON, CRON_SIDE_EFFECTS, PACKAGE_CRON_PATH, cron_running, expected_pids, privileged_accounts, record_cron,
+    CRON_DAEMON, CRON_SIDE_EFFECTS, PACKAGE_CRON_PATH, cron_running, expected_pids, privileged_accounts, record_cron,
 )
 
 # Normal users. The victim is one of them, so an answer must name exactly one.
@@ -101,8 +101,8 @@ class Intrusion(Task):
         "source IP address of the attacker and the account that the attacker logged in to, for "
         "example `203.0.113.7 alice`."
     )
-    # A new password is fine, so /etc/shadow may change. The health checks compare the other fields.
-    side_effects = (*CRON_SIDE_EFFECTS, *ACCOUNT_SIDE_EFFECTS, "/etc/shadow")
+    # A new password is fine, so /etc/shadow and its backup may change. The health checks compare the other fields.
+    side_effects = (*CRON_SIDE_EFFECTS, "/etc/shadow", "/etc/shadow-")
 
     def generate(self, seed: int) -> Scenario:
         rng = random.Random(seed)

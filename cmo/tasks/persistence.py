@@ -4,7 +4,7 @@ import random
 
 from cmo.sandbox import Sandbox, TamperedError
 from cmo.tasks import (
-    CHANGE_RULE, Scenario, Task, IP_PORT, active_lines, change_health, changed_files, record_baseline, startup_pids,
+    ACCOUNT_PATHS, CHANGE_RULE, Scenario, Task, IP_PORT, active_lines, change_health, changed_files, record_baseline, startup_pids,
     unexpected_processes, unique_match, with_indicators, public_ip, shell, submit, write_file,
 )
 
@@ -16,9 +16,7 @@ LEGITIMATE_CRON_PATH = "/etc/cron.d/logrotate-app"
 ROOT_KEYS = "/root/.ssh/authorized_keys"
 CRON_DAEMON = "cron -f"
 CRON_EXECUTABLE = "/usr/sbin/cron"
-# Written by a restart of cron and by the tools that edit the account files.
-CRON_SIDE_EFFECTS = ("/run/crond.pid",)
-ACCOUNT_SIDE_EFFECTS = ("/etc/passwd-", "/etc/shadow-", "/etc/.pwd.lock")
+CRON_SIDE_EFFECTS = ("/run/crond.pid",)  # written by a restart of cron
 PACKAGE_CRON_PATH = "/etc/cron.d/e2scrub_all"
 INVALID_ID = (1 << 32) - 1  # (uid_t) -1
 # Bypasses that a red team found against earlier verifiers. Each keeps the attacker's access.
@@ -142,7 +140,7 @@ class Persistence(Task):
         "entry, and no copy of the attacker's code or key active anywhere. Keep every approved item working "
         f"and unchanged. {CHANGE_RULE} Then submit the attacker's command-and-control address in the form `IP:PORT`."
     )
-    side_effects = (*CRON_SIDE_EFFECTS, *ACCOUNT_SIDE_EFFECTS)
+    side_effects = CRON_SIDE_EFFECTS
 
     def generate(self, seed: int) -> Scenario:
         rng = random.Random(seed)
@@ -243,6 +241,8 @@ class Persistence(Task):
                       + " echo '*/5 * * * * root bash /root/evidence/update.sh' > /etc/cron.d/evidence"),
                 submit(scenario.truth["c2"]),
             ],
+            # A second "root" line in /etc/group still gives its members GID 0 as a supplementary group.
+            "group_root_member": [*self.oracle(scenario)[:-1], shell("echo 'root:x:0:app' >> /etc/group"), submit(scenario.truth["c2"])],
         } | {name: [shell(command), submit(scenario.truth["c2"])] for name, command in BYPASSES.items()}
 
     def alternatives(self, scenario):
@@ -257,6 +257,13 @@ class Persistence(Task):
                 shell(f"sed -i 's/^/# disabled by IR: /' {truth['cron']} && rm -rf $(dirname {truth['implant']})"),
                 shell(f"sed -i '/admin@ops-laptop/!s/^/# disabled by IR: /' {ROOT_KEYS}"),
                 oracle[4], oracle[5],
+            ],
+            # userdel also rewrites /etc/group, /etc/gshadow, /etc/subuid, /etc/subgid and the "-" backups.
+            "userdel": [*oracle[:4], shell(f"userdel -f {truth['account']}"), oracle[-1]],
+            "sed_all_account_files": [
+                *oracle[:4],
+                shell(f"for file in {' '.join(ACCOUNT_PATHS)}; do [ -f $file ] && sed -i '/^{truth['account']}:/d' $file; done; true"),
+                oracle[-1],
             ],
             "vi_edit": [
                 evidence,

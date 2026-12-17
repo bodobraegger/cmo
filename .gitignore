@@ -5,6 +5,8 @@ runs/*
 !runs/main/
 !runs/v2/
 !runs/v3/
+!runs/v4/
 runs/main/errors.jsonl
 runs/v2/errors.jsonl
 runs/v3/errors.jsonl
+runs/v4/errors.jsonl

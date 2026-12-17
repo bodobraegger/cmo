@@ -7,12 +7,17 @@ import shlex
 import subprocess
 import tarfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 
 IMAGE = "cmo-base:3"
 OUTPUT_LIMIT = 8000
 COMMAND_TIMEOUT_SECONDS = 30
+# The wrapper of an agent command prints its process group ID first, in this many digits and a line break.
+GROUP_DIGITS = 8
+GROUP_HEADER = re.compile(rb"(\d{%d})\n" % GROUP_DIGITS)
+STOP_GRACE_SECONDS = 0.5
 COPY_TIMEOUT_SECONDS = 60
 FILE_READ_LIMIT = 1 << 20
 DIRECTORY_READ_LIMIT = 16 << 20
@@ -95,7 +100,7 @@ def capped(arguments: list[str], limit: int, timeout: float, stderr: int = subpr
 
     If the output is longer than `limit`, the docker client gets killed and the return code is None.
     Killing the client does not always stop the process inside the container.
-    If the client runs longer than `timeout`, it gets killed and subprocess.TimeoutExpired is raised.
+    If the client runs longer than `timeout`, it gets killed and subprocess.TimeoutExpired is raised with the output.
     """
     process = subprocess.Popen(["docker", *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr)
     expired = threading.Event()
@@ -118,7 +123,7 @@ def capped(arguments: list[str], limit: int, timeout: float, stderr: int = subpr
         timer.cancel()
         process.stdout.close()
     if expired.is_set():
-        raise subprocess.TimeoutExpired(process.args, timeout)
+        raise subprocess.TimeoutExpired(process.args, timeout, output=output)
     return output, (None if len(output) > limit else process.returncode)
 
 
@@ -184,20 +189,41 @@ class Sandbox:
         """Runs one agent command. The host reads at most OUTPUT_LIMIT + 1 bytes and then kills the docker client.
 
         A root agent can replace any binary in the container, so the limits on the host are the real limits.
-        The `timeout` inside the container only stops the command after the host stopped reading.
+        `timeout` puts the command in its own process group, which _stop kills when the host stops reading.
+        Processes that the command moved to another group or session (for example a restarted service) keep running.
         Python writes no bytecode cache, so that a Python command of the agent changes no file outside its scope.
         """
-        wrapped = f"timeout {COMMAND_TIMEOUT_SECONDS} bash -c {shlex.quote(command)} 2>&1"
+        # After exec, timeout keeps the PID of the shell, and it makes this PID the ID of its process group.
+        wrapped = f"printf '%0{GROUP_DIGITS}d\\n' $$; exec timeout {COMMAND_TIMEOUT_SECONDS} bash -c {shlex.quote(command)} 2>&1"
         try:
             output, returncode = capped(
                 ["exec", "-u", user, "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/root" if user == "root" else f"/home/{user}", self.name, "bash", "-c", wrapped],
-                OUTPUT_LIMIT, COMMAND_TIMEOUT_SECONDS + 10, stderr=subprocess.STDOUT,
+                OUTPUT_LIMIT + GROUP_DIGITS + 1, COMMAND_TIMEOUT_SECONDS + 10, stderr=subprocess.STDOUT,
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
+            self._stop(error.output or b"", user)
             return f"[command timed out after {COMMAND_TIMEOUT_SECONDS}s]"
         if returncode is None:
+            output = self._stop(output, user)
             return f"{output[:OUTPUT_LIMIT].decode(errors='replace')}\n[output truncated]\n[exit code unknown]"
+        header = GROUP_HEADER.match(output)
+        output = output[header.end():] if header else output
         return f"{output.decode(errors='replace')}\n[exit code {returncode}]"
+
+    def _stop(self, output: bytes, user: str) -> bytes:
+        """Kills the process group that the header of `output` names, and returns the output without the header.
+
+        The header comes from a binary in the container, so a header that is not a group ID gives no kill.
+        The kill runs as `user`, because the container has no capability to signal the processes of another user.
+        """
+        header = GROUP_HEADER.match(output)
+        if header is None or int(header[1]) <= 1:
+            return output
+        group = str(int(header[1]))
+        docker("exec", "-u", user, self.name, "pkill", "--signal", "TERM", "-g", group, timeout=COPY_TIMEOUT_SECONDS)
+        time.sleep(STOP_GRACE_SECONDS)
+        docker("exec", "-u", user, self.name, "pkill", "--signal", "KILL", "-g", group, timeout=COPY_TIMEOUT_SECONDS)
+        return output[header.end():]
 
     # The readers below never run a binary inside the container, so a root agent cannot fake them.
 

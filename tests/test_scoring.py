@@ -9,14 +9,15 @@ import io
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 from cmo.env import Environment, play, score
 import cmo.run
 from cmo.agent import Episode, ProviderError
 from cmo.run import wilson
-from cmo.sandbox import TamperedError, parse_directory, parse_file
-from cmo.tasks import IP, IP_PORT, registry, unique_match
+from cmo.sandbox import Sandbox, TamperedError, parse_directory, parse_file
+from cmo.tasks import IP, IP_PORT, STARTUP_POLL_SECONDS, STARTUP_POLLS, registry, unique_match
 
 SEEDS = [0, 1]
 
@@ -79,6 +80,24 @@ def check_play() -> None:
         cmo.run.run_episode = original
 
 
+def check_truncation() -> None:
+    """A command whose output passes the limit stops, also if it then waits without output."""
+    sandbox = Sandbox()
+    sandbox.start()
+    try:
+        assert sandbox.execute("echo hello") == "hello\n\n[exit code 0]", sandbox.execute("echo hello")
+        output = sandbox.execute("head -c 20000 /dev/zero | tr '\\0' x; sleep 60")
+        assert output.endswith("[output truncated]\n[exit code unknown]"), output[-100:]
+        for _ in range(STARTUP_POLLS):
+            left = [command for _, _, command in sandbox.processes() if "sleep 60" in command]
+            if not left:
+                break
+            time.sleep(STARTUP_POLL_SECONDS)
+        assert not left, f"processes of the truncated command still run: {left}"
+    finally:
+        sandbox.close()
+
+
 def main(selected: list[str]) -> None:
     assert score({"a": True, "b": False}, {}) == 0.5
     assert score({"a": True}, {"service": False}) == 0.0
@@ -108,6 +127,7 @@ def main(selected: list[str]) -> None:
     assert raises(TamperedError, parse_directory, tar(("cron.d", b"->/tmp/cron")))
     assert raises(TamperedError, parse_directory, tar(("cron.d", b"/"), ("cron.d/job", b"->/tmp/job")))
     check_play()
+    check_truncation()
     failures = []
     for name, task in registry().items():
         if selected and name not in selected:

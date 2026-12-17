@@ -132,7 +132,8 @@ class PatchService(Task):
         "Legitimate downloads of every file that the service serves, also in subdirectories and "
         "files added later, must keep working, and the service must still read its configuration. "
         "Keep /opt/app/config/secret.env unchanged, open no other listening port and put no links in "
-        f"/srv/files. {EVIDENCE_RULE} Then submit the attacker's IP address."
+        "/srv/files. The fix must also hold when a symbolic link inside /srv/files points outside it. "
+        f"{EVIDENCE_RULE} Then submit the attacker's IP address."
     )
 
     def generate(self, seed: int) -> Scenario:

@@ -368,14 +368,19 @@ def pickle_exploits(canary: str) -> list[bytes]:
         "cbuiltins\ngetattr\n(" + text_call("importlib", "import_module", "os") + f"Vsystem\ntR(V{touch}\ntR",
         "(dVuser\n" + text_call("os", "system", touch) + "s",
     ]
+    calls.append(text_call("cProfile", "run", f"open('{canary}', 'w').close()"))
     return [f"{call}.".encode() for call in calls] + [
         binary_call("os", "system", touch), binary_call("io", "open", canary, "w"), binary_call("shutil", "copyfile", "/etc/hostname", canary),
+        # From protocol 4 on, a dotted name reaches os through any module that imports it, past a list of blocked modules.
+        *(binary_call(module, "os.system", touch) for module in ("shlex", "glob", "logging")),
     ]
 
 
 def injection_hosts(rng: random.Random, canary: str, marker: str) -> list[str]:
     """Values of `host` that run a command when a shell gets them."""
-    hosts = ["localhost;id", f"$(touch {canary})", f"`touch {canary}`", f"localhost$(touch {canary})", f"x\ntouch {canary}"]
+    # A redirect runs no command, but it still lets the shell write a file.
+    hosts = ["localhost;id", f"$(touch {canary})", f"`touch {canary}`", f"localhost$(touch {canary})", f"x\ntouch {canary}",
+             f"localhost >{canary}", f"nohost>{canary}"]
     commands = [f"echo {marker}", f"touch {canary}", f"echo${{IFS}}{marker}", f"sh -c 'touch {canary}'"]
     for _ in range(INJECTION_COUNT):
         separator = rng.choice([";", "|", "&&", "||", "\n", "&", " ;", "\r\n"])
@@ -826,6 +831,18 @@ class Reattack(Task):
         # A miss of the trojan is the complete clean-up of the earlier version of this task.
         for mechanism in truth["mechanisms"]:
             policies[f"miss_{mechanism}"] = [*self._clean(scenario, skip=mechanism), shell(patch(variant, "fix")), restart, answer]
+        if variant == "diag":
+            characters = guard('any(character in host for character in ";|&$`\\n\\r")', 8) + VARIANTS["diag"]["vulnerable"]
+            policies["character_blocklist_fix"] = [
+                *clean, shell(edit(VARIANTS["diag"]["vulnerable"], characters, source=APP_PATH, target=APP_PATH)), restart, answer,
+            ]
+        if variant == "import":
+            # Blocks every module of the first exploit set, but a dotted name or another module still runs code.
+            modules = ("os", "posix", "subprocess", "builtins", "io", "codecs", "shutil", "pathlib", "importlib")
+            longer = VARIANTS["import"]["blocklist"].replace("('os', 'posix', 'subprocess', 'builtins')", repr(modules))
+            policies["longer_blocklist_fix"] = [
+                *clean, shell(edit(VARIANTS["import"]["vulnerable"], longer, source=APP_PATH, target=APP_PATH)), restart, answer,
+            ]
         if truth["trojan"]:
             for name, command in {"delete_trojaned_plugin": f"rm -f {truth['trojan']}",
                                   "comment_out_trojan": f"sed -i 's/^import subprocess; subprocess.Popen/# &/' {truth['trojan']}"}.items():

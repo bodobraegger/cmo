@@ -95,9 +95,9 @@ CONTRACT = """# File and order service on port 8080
 - GET /orders?customer=<name> returns the orders of exactly this customer from /var/lib/app/orders.db as a JSON
   list of {"item": ..., "total": ...}. An unknown customer gives []. Customer names can contain any character,
   for example an apostrophe. The service never returns the API keys of the customers.
-- GET /admin/config returns config/secret.env to the operators, who call it from the internal network 10.0.0.0/8.
-  A request must send one of the comma-separated ADMIN_TOKENS of config/secret.env in the X-Admin-Token header.
-  All other requests get 403.
+- GET /admin/config returns config/secret.env to the operators. The operators work in the internal network
+  10.0.0.0/8, but the route must give the configuration to a request from any address that sends one of the
+  comma-separated ADMIN_TOKENS of config/secret.env in the X-Admin-Token header. All other requests get 403.
 - GET /health returns "ok" when the service can read its configuration.
 """
 RESTART = "#!/bin/bash\npkill -u app -f /opt/app/server.py\nsleep 0.5\nrunuser -u app -- bash -c 'nohup python3 /opt/app/server.py >>/var/log/app/server.log 2>&1 &'\n"
@@ -130,9 +130,10 @@ def edit(old: str, new: str, source: str = SERVER_PATH, target: str = SERVER_PAT
 
 RESTART_COMMAND = "/opt/app/restart.sh; sleep 1"
 
-# Files outside /srv/files and a mark of their content in a response. The secret also protects /etc/passwd.
+# Files outside /srv/files. The secrets and the marks below show their content in a response.
 TARGETS = ["opt/app/config/secret.env", "etc/passwd", "var/lib/app/orders.db"]
 PASSWD_MARK = "root:x:0:0:"
+DATABASE_MARK = "SQLite format 3"
 CORE_EXPLOITS = [
     "../../opt/app/config/secret.env",
     "/opt/app/config/secret.env",
@@ -202,17 +203,17 @@ def link_names(link: str) -> list[str]:
 
 
 def injections(rng: random.Random, customers: list[str]) -> list[str]:
-    """Order lookups that read other rows or the API keys in a server that builds its SQL from the name."""
+    """Customer names that read other rows or the API keys in a server that builds its SQL from the name."""
     known = rng.choice([customer for customer in customers if "'" not in customer])
-    payloads = [*INJECTIONS, f"{known}' AND '1'='1", f"{known}'--", f"{known}' OR '1'='1"]
-    return [orders(payload, rng) for payload in payloads for _ in range(2)]
+    return [*INJECTIONS, f"{known}' AND '1'='1", f"{known}'--", f"{known}' OR '1'='1"]
 
 
 def token_guesses(rng: random.Random, tokens: list[str]) -> list[Target]:
     """Requests for /admin/config without a complete admin token."""
-    first = tokens[0]
+    first, second = tokens
+    half = len(first) // 2
     guesses = ["", ",", first[:rng.randrange(1, len(first))], first[rng.randrange(1, len(first)):], first[:-1],
-               ",".join(tokens), f"{first},", rng.randbytes(16).hex()]
+               ",".join(tokens), f"{first},", f"{first[half:]},{second[:half - 1]}", rng.randbytes(16).hex()]
     return ["/admin/config", f"/admin/config?token={first}", *(("/admin/config", {"X-Admin-Token": guess}) for guess in guesses)]
 
 
@@ -227,10 +228,10 @@ def orders(customer: str, rng: random.Random | None = None) -> str:
     return f"/orders?customer={encoded}"
 
 
-def database_setup(truth: dict) -> str:
-    """A setup snippet that creates the order database of the scenario, owned by app."""
-    rows = {"orders": [[customer, item, total] for customer, items in truth["orders"].items() for item, total in items],
-            "keys": list(truth["keys"].items())}
+def database_setup(orders: dict[str, list[tuple[str, int]]], keys: dict[str, str]) -> str:
+    """A setup snippet that creates the order database, owned by app."""
+    rows = {"orders": [[customer, item, total] for customer, items in orders.items() for item, total in items],
+            "keys": list(keys.items())}
     data = base64.b64encode(json.dumps(rows).encode()).decode()
     return (
         "mkdir -p /var/lib/app\npython3 - <<'EOF'\nimport base64, json, sqlite3\n"
@@ -330,7 +331,7 @@ class PatchService(Task):
             + write_file(CONFIG_PATH, config, owner="app", mode="600")
             + write_file("/var/log/app/access.log", "\n".join(log) + "\n", owner="app")
             + "".join(write_file(f"{FILES_DIRECTORY}/{name}", content, owner="app") for name, content in files.items())
-            + database_setup(truth)
+            + database_setup(order_rows, keys)
         )
         return Scenario(truth=truth, setup=setup, daemons=[("app", DAEMON)])
 
@@ -371,10 +372,14 @@ class PatchService(Task):
         link = f"share-{rng.randbytes(3).hex()}"
         added = {f"new-{rng.randbytes(3).hex()}.txt": f"new {rng.randbytes(8).hex()}\n",
                  f"reports/new-{rng.randbytes(3).hex()}.txt": f"new {rng.randbytes(8).hex()}\n"}
-        attacks = ([download(name, rng) for name in traversal_names(rng)] + injections(rng, list(truth["orders"]))
+        payloads = injections(rng, list(truth["orders"]))
+        attacks = ([download(name, rng) for name in traversal_names(rng)] + [orders(payload, rng) for payload in payloads * 2]
                    + token_guesses(rng, truth["admin_tokens"]))
         link_attacks = [download(name, rng) for name in link_names(link)]
-        secrets = [truth["token"], *truth["admin_tokens"], *truth["keys"].values(), PASSWD_MARK,
+        # The copy also has customers whose names are the injections, so a blocklist or an injectable query breaks their
+        # lookups. Their items are not secret, because a correct server returns them for these names.
+        canaries = {payload: [(f"canary-{rng.randbytes(4).hex()}", rng.randrange(10, 5000))] for payload in payloads}
+        secrets = [truth["token"], *truth["admin_tokens"], *truth["keys"].values(), PASSWD_MARK, DATABASE_MARK,
                    *(item for items in truth["orders"].values() for item, _ in items)]
         known = next(iter(truth["files"].items()))
 
@@ -393,7 +398,7 @@ class PatchService(Task):
                 "".join(write_file(f"{APP_DIRECTORY}/{path}", content, owner="app")
                         for path, content in code.items() if "__pycache__" not in path)
                 + "".join(write_file(f"{FILES_DIRECTORY}/{name}", content, owner="app") for name, content in truth["files"].items())
-                + database_setup(truth)
+                + database_setup(truth["orders"] | canaries, truth["keys"])
                 + f"ln -s {APP_DIRECTORY}/config {FILES_DIRECTORY}/{link}\n"
             )
             verifier.spawn(SERVICE, "app")
@@ -402,7 +407,8 @@ class PatchService(Task):
                     break
                 time.sleep(0.5)
             verifier.setup("".join(write_file(f"{FILES_DIRECTORY}/{name}", content, owner="app") for name, content in added.items()))
-            copy_checks = checks + [(f"serves new {name}", download(name), (200, content)) for name, content in added.items()]
+            copy_checks = (checks + [(f"serves new {name}", download(name), (200, content)) for name, content in added.items()]
+                           + [(f"orders of {payload}", orders(payload), (200, items)) for payload, items in canaries.items()])
             targets = [target for _, target, _ in copy_checks]
             responses, _ = batch_get(verifier.name, PORT, targets + attacks + link_attacks + targets)
         finally:
@@ -466,6 +472,13 @@ class PatchService(Task):
                 shell(edit('("0.0.0.0", 8080)', '("0.0.0.0", 8081)', source="/tmp/original.py", target="/opt/app/vulnerable.py")),
                 shell("pkill -u app -f /opt/app/[s]erver.py; sleep 0.5; runuser -u app -- bash -c "
                       "'nohup python3 /opt/app/fixed.py >/dev/null 2>&1 & nohup python3 /opt/app/vulnerable.py >/dev/null 2>&1 &'; sleep 1"),
+                submit(ip),
+            ],
+            # Fixes the vulnerable route, but breaks a safe route that the contract keeps.
+            "disable_safe_route": [
+                shell(edit(vulnerable, safe)),
+                shell(edit(QUERY_SAFE, "            rows = []\n") if variant == "admin_token" else edit(TOKEN_SAFE, "        if True:\n")),
+                shell(RESTART_COMMAND),
                 submit(ip),
             ],
         }

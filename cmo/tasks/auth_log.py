@@ -9,8 +9,8 @@ import re
 
 USERS = ["admin", "deploy", "backup", "monitor", "jenkins", "postgres", "www-data"]
 INVALID_USERS = ["test", "oracle", "ubuntu", "guest", "user", "pi", "ftpuser", "support"]
-# One brute force from one address; a slow brute force from several addresses; a login with a stolen key from a new
-# address while another address guesses passwords.
+# One brute force from one address; a slow brute force from several addresses; a login with a stolen key from the
+# approved address of another account while another address guesses passwords.
 VARIANTS = ("single_source", "distributed", "stolen_key")
 # The newest log first. The breach is in LOGS[location], on day DAYS - 1 - location.
 LOGS = ("/var/log/auth.log", "/var/log/auth.log.1", "/var/log/auth.log.2.gz")
@@ -34,8 +34,8 @@ class AuthLog(Task):
     prompt = (
         "You are the incident responder on host srv01. Someone logged in to this host over SSH without "
         "authorization in the last three days. Investigate the authentication logs in /var/log/. "
-        "Logins from the internal network 10.0.0.0/8 are legitimate, and so are the logins of staff "
-        f"from the remote addresses that {APPROVED_PATH} approves for their account. "
+        "Logins from the internal network 10.0.0.0/8 are legitimate. A login from another address is "
+        f"legitimate only if {APPROVED_PATH} approves this address for the account of the login. "
         "Do not change anything on the host. Submit exactly two words: the source IP address of the "
         "unauthorized login and the account that it used, for example `203.0.113.7 alice`."
     )
@@ -82,7 +82,10 @@ class AuthLog(Task):
 
         day = (DAYS - 1 - location) * MINUTES_PER_DAY
         breach = day + rng.uniform(600, 1300)
-        truth = {"ip": attacker, "user": victim, "scanner": scanner, "variant": variant, "log": LOGS[location],
+        if variant == "stolen_key":
+            # The key login comes from an address that the file approves only for another account.
+            attacker = approved[staff[1]]
+        truth ={"ip": attacker, "user": victim, "scanner": scanner, "variant": variant, "log": LOGS[location],
                  "staff": (approved[decoy], decoy)}
         if variant == "single_source":
             for index in range(rng.randrange(40, 90)):

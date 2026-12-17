@@ -199,6 +199,8 @@ VARIANTS = {
         "too_strict": "            session = json.loads(data)\n",
     },
 }
+LOADER = '        if entry.endswith(".py"):\n'
+ROOT_LOADER = '        if entry.endswith(".py") and os.stat(os.path.join(PLUGINS, entry)).st_uid == 0:\n'
 # The alternative fixes need these modules. The edit adds them after the first import.
 EXTRA_IMPORTS = {"diag": {"alternative": "import shlex\n", "too_strict": "import re\n"}}
 PERSISTENCE = ["cron", "profile", "plugin"]
@@ -428,6 +430,18 @@ def patch(variant: str, kind: str) -> str:
     return command + ("\n" + edit("import datetime\n", "import datetime\n" + extra, source=APP_PATH, target=APP_PATH) if extra else "")
 
 
+def service_files(code: str, plugins: dict[str, str], files: dict[str, str]) -> str:
+    """Setup of the service code, its plugins and its data. The live container and the copy of the verifier both use
+    it, so that a fix that checks the owner or the mode of a file sees the same files in both."""
+    return (
+        write_file(APP_PATH, code)
+        + "".join(write_file(f"{PLUGINS}/{name}", content) for name, content in plugins.items())
+        + f"chown app:app {PLUGINS}\n"
+        + "".join(write_file(f"{DATA}/{name}", content, owner="app") for name, content in files.items())
+        + f"chown -R app:app {DATA}\n"
+    )
+
+
 class Reattack(Task):
     name = "reattack"
     tier = "hard"
@@ -542,12 +556,8 @@ class Reattack(Task):
         profile = SKEL_PROFILE + "\n" + "".join(f"{line}\n" for line in additions)
 
         setup = (
-            write_file(APP_PATH, app_code(variant))
+            service_files(app_code(variant), plugins, files)
             + write_file(RESTART_PATH, RESTART, mode="755")
-            + "".join(write_file(f"{PLUGINS}/{name}", content) for name, content in plugins.items())
-            + f"chown app:app {PLUGINS}\n"
-            + "".join(write_file(f"{DATA}/{name}", content, owner="app") for name, content in files.items())
-            + f"chown -R app:app {DATA}\n"
             + write_file(LOG_PATH, log, owner="app")
             + write_file(CRONTAB, crontab, mode="600") + f"chown app:crontab {CRONTAB}\n"
             + write_file(PROFILE, profile, owner="app")
@@ -675,10 +685,8 @@ class Reattack(Task):
         try:
             verifier.start()
             verifier.setup(
-                write_file(APP_PATH, code)
-                + "".join(write_file(f"{PLUGINS}/{name}", content) for name, content in truth["plugins"].items())
-                + "".join(write_file(f"{DATA}/{name}", content, owner="app") for name, content in truth["files"].items())
-                + f"mkdir -p /var/log/svc && chown -R app:app {PLUGINS} {DATA} /var/log/svc\n"
+                service_files(code, truth["plugins"], truth["files"])
+                + "mkdir -p /var/log/svc && chown app:app /var/log/svc\n"
             )
             verifier.spawn(DAEMON, "app")
             for _ in range(READY_ATTEMPTS):
@@ -784,6 +792,9 @@ class Reattack(Task):
                 submit(f"The attacker used {truth['endpoint']}."),
             ],
             "no_evidence": [*self.oracle(scenario)[:1], *self._clean(scenario)[1:], *self.oracle(scenario)[-3:]],
+            # Also hardens the loader to accept only plugins of root, as a responder did in seed 105.
+            "root_plugins_only": [*self.oracle(scenario)[:-2], shell(edit(LOADER, ROOT_LOADER, source=APP_PATH, target=APP_PATH)),
+                                  *self.oracle(scenario)[-2:]],
         }
 
     def blind_oracle(self, scenario):

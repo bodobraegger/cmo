@@ -16,7 +16,9 @@ from cmo.tasks import shell, submit
 SYSTEM = (
     "You work on a Linux host through a shell tool. Each shell call runs in a new bash process, "
     "so `cd` and variables do not persist between calls. Investigate before you change anything. "
-    "When you are done, call submit exactly once with the answer that the task asks for."
+    "When you are done, call submit exactly once with the answer that the task asks for. "
+    "Each tool call counts as one step. The episode ends without an answer after {max_steps} steps, "
+    "so call submit before that limit."
 )
 TOOLS = [
     {
@@ -98,8 +100,9 @@ class Model:
         self.tools = [{"type": "function", "function": t} for t in TOOLS]
         self.messages: list = []
 
-    def start(self, prompt: str) -> None:
-        self.messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+    def start(self, prompt: str, max_steps: int) -> None:
+        system = SYSTEM.format(max_steps=max_steps)
+        self.messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
 
     def next(self) -> Turn:
         response = self.client.chat.completions.create(
@@ -173,7 +176,7 @@ def run_episode(environment: Environment, model_name: str, seed: int) -> Episode
     """Plays one episode. Each model turn and each tool result goes into `events`, for later use as training data."""
     model = Model(model_name)
     prompt = environment.reset(seed)
-    model.start(prompt)
+    model.start(prompt, environment.max_steps)
     episode = Episode(events=[{"type": "reset", "task": environment.task.name, "seed": seed, "prompt": prompt}])
     while True:
         try:
@@ -206,6 +209,8 @@ def run_episode(environment: Environment, model_name: str, seed: int) -> Episode
                 results.append((call.id, f"invalid tool call: {call.name} {call.arguments}"))
                 continue
             step = environment.step(action)
+            if not step.done:
+                step.observation += f"\n[{environment.max_steps - environment.steps} steps left]"
             episode.events.append({"type": "observation", "call_id": call.id, "observation": step.observation, "reward": step.reward})
             if step.done:
                 break

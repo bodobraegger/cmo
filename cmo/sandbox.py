@@ -10,7 +10,7 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 
-IMAGE = "cmo-base:2"
+IMAGE = "cmo-base:3"
 OUTPUT_LIMIT = 8000
 COMMAND_TIMEOUT_SECONDS = 30
 COPY_TIMEOUT_SECONDS = 60

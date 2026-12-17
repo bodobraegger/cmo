@@ -186,7 +186,7 @@ The requirements are Docker, Python 3.11 or later, and `uv`.
 Build the base image:
 
 ```sh
-docker build --network host -t cmo-base:2 images/base
+docker build --network host -t cmo-base:3 images/base
 ```
 
 The build uses the host network only so that `apt-get` can download packages. Task containers always

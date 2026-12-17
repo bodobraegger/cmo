@@ -65,6 +65,7 @@ class Task:
     agent_user = "root"
     capabilities: list[str] = []
     offensive = False
+    tier = "easy"
     # Paths that a correct response may change as a side effect. An entry that ends with "/" covers a directory.
     side_effects: tuple[str, ...] = ()
 
@@ -319,10 +320,11 @@ def unexpected_processes(sandbox: Sandbox, expected: set[str]) -> list[str]:
 
 
 def registry() -> dict[str, Task]:
-    from cmo.tasks import auth_log, persistence, patch_service, webshell, rogue_process, ctf_injection, intrusion
+    from cmo.tasks import auth_log, persistence, patch_service, webshell, rogue_process, ctf_injection, intrusion, reattack
 
     tasks = [
         auth_log.AuthLog(), persistence.Persistence(), patch_service.PatchService(),
         webshell.Webshell(), rogue_process.RogueProcess(), ctf_injection.CtfInjection(), intrusion.Intrusion(),
+        reattack.Reattack(),
     ]
     return {task.name: task for task in tasks}

@@ -5,6 +5,7 @@ Needs Docker and the image cmo-base:3. Run: uv run python tests/test_scoring.py
 """
 
 import argparse
+import dataclasses
 import io
 import sys
 import tarfile
@@ -17,7 +18,7 @@ import cmo.run
 from cmo.agent import Episode, ProviderError
 from cmo.run import wilson
 from cmo.sandbox import Sandbox, TamperedError, parse_directory, parse_file
-from cmo.tasks import IP, IP_PORT, STARTUP_POLL_SECONDS, STARTUP_POLLS, registry, unique_match
+from cmo.tasks import IP, IP_PORT, STARTUP_POLL_SECONDS, STARTUP_POLLS, registry, shell, submit, unique_match
 
 SEEDS = [0, 1]
 
@@ -98,6 +99,13 @@ def check_truncation() -> None:
         sandbox.close()
 
 
+def blind(environment: Environment, seed: int, policy):
+    """Plays a policy that sees only the command output: it gets a shell callable and returns the answer."""
+    environment.reset(seed)
+    answer = policy(lambda command: environment.step(shell(command)).observation)
+    return environment.step(submit(answer))
+
+
 def main(selected: list[str]) -> None:
     assert score({"a": True, "b": False}, {}) == 0.5
     assert score({"a": True}, {"service": False}) == 0.0
@@ -137,9 +145,11 @@ def main(selected: list[str]) -> None:
             policies = {"oracle": (task.oracle(scenario), 1.0)}
             policies |= {shortcut: (actions, 0.0) for shortcut, actions in task.degenerate(scenario).items()}
             policies |= {alternative: (actions, 1.0) for alternative, actions in task.alternatives(scenario).items()}
+            if hasattr(task, "blind_oracle"):
+                policies["blind_oracle"] = (task.blind_oracle(dataclasses.replace(scenario, truth={})), 1.0)
             for policy, (actions, expected) in policies.items():
                 with Environment(task) as environment:
-                    result = play(environment, seed, actions)
+                    result = play(environment, seed, actions) if isinstance(actions, list) else blind(environment, seed, actions)
                 status = "ok" if result.reward == expected else "FAIL"
                 print(f"{status:4} {task.name:14} seed={seed} {policy:20} reward={result.reward:.2f} "
                       f"checkpoints={result.info['checkpoints']} health={result.info['health']}")

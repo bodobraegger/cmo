@@ -419,8 +419,8 @@ of the host, which an agent read from `/etc/resolv.conf`. The current code hides
 
 Two earlier runs are in the repository, and their numbers are not comparable with the tables below.
 `runs/main/` holds a run with 6 tasks, including Claude Fable 5, on an older verifier that had the
-bypasses in "Verifier audits". `runs/v2/` holds the run at commit `3836368`, before the fixes of the
-episode audit.
+bypasses in "Verifier audits". `runs/v2/` holds the run at commit `f792c8a` (named `3836368` in its
+logs), before the fixes of the episode audit.
 
 Each cell gives the mean reward and, in parentheses, the number of episodes with reward 1.0. A
 blocked episode ended with a refusal or a content filter before the agent did any work, and the

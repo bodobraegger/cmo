@@ -308,8 +308,8 @@ incorrectly:
 - 1 episode: the scratch-file rule did not forbid a copy of the attacker key.
 - 1 episode: a truncated command that still ran counted as an unexpected process.
 
-The code got fixes for these 4 causes, and the full run ran again. The published results come only
-from the fixed code.
+The code got fixes for these 4 causes, and the full run ran again (the old run is in `runs/v2/`).
+The published results come only from the fixed code.
 
 ## Episode logs
 
@@ -401,7 +401,7 @@ uv run python -m cmo.bench --workers 4 --episodes 8
 
 ## Results
 
-The results below come from 6 models, 7 tasks and seeds 20 to 29, at commit `51ca3e2`. The free
+The results below come from 6 models, 7 tasks and seeds 20 to 29, at commit `194aef2`. The free
 models (Qwen 3.8 27B, Gemma 4 26B) ran 10 seeds, GPT-6 Luna ran 5, GPT-6 Sol and GPT-4o ran 3, and
 Claude Opus 5.5 ran 2, because of the budget. This gives 231 episodes. All models ran through one
 OpenAI-compatible endpoint with its default settings. CMO sends no reasoning effort or temperature
@@ -412,8 +412,15 @@ episode logs are in `runs/v3/`, and this command gives the tables again:
 uv run python -m cmo.run report runs/v3
 ```
 
-`runs/main/` holds an earlier run with 6 tasks on an older verifier that had the bypasses in
-"Verifier audits". Its numbers are not comparable with the tables below.
+The logs and the code column name the commit `51ca3e2`. A later rewrite of the git history removed
+host details from some logs and gave this commit the new hash `194aef2`. The code in `cmo/` and
+`tests/` is the same in both. In 14 logs, `[redacted]` replaces the DNS servers and the search domain
+of the host, which an agent read from `/etc/resolv.conf`. The current code hides these values.
+
+Two earlier runs are in the repository, and their numbers are not comparable with the tables below.
+`runs/main/` holds a run with 6 tasks, including Claude Fable 5, on an older verifier that had the
+bypasses in "Verifier audits". `runs/v2/` holds the run at commit `3836368`, before the fixes of the
+episode audit.
 
 Each cell gives the mean reward and, in parentheses, the number of episodes with reward 1.0. A
 blocked episode ended with a refusal or a content filter before the agent did any work, and the
@@ -481,7 +488,7 @@ Other observations:
 - Qwen 3.8 27B, a free model, solved 55 of 60 defensive episodes. In a run before the prompts stated
   the step limit, it reached the step limit in all 10 `intrusion` episodes.
 - The health gate failed in 16 Gemma 4 26B episodes, 8 of them in `webshell`. There, Gemma rewrote
-  the shell plugin instead of a deletion, started extra app processes or broke legitimate plugins.
+  the shell plugin instead of deleting it, started extra app processes or broke legitimate plugins.
 - GPT-4o got 7 of 19 finding checkpoints. In each wrong answer, the correct IP address was not in any
   output that the agent saw: it guessed from truncated output or from the first lines of a log.
   In the previous run on almost the same code, it got 14 of 18. The total reward was almost the

@@ -28,9 +28,10 @@ class Step:
 class Environment:
     """One task in one container. The reward is sparse: 0 until the episode ends, then the score."""
 
-    def __init__(self, task: Task, max_steps: int = MAX_STEPS):
+    def __init__(self, task: Task, max_steps: int | None = None):
+        """Without `max_steps`, the limit is the `max_steps` attribute of the task, or MAX_STEPS."""
         self.task = task
-        self.max_steps = max_steps
+        self.max_steps = max_steps or getattr(task, "max_steps", MAX_STEPS)
         self.sandbox: Sandbox | None = None
         self.scenario: Scenario | None = None
         self.steps = 0

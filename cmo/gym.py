@@ -7,7 +7,7 @@ not have to. There are no `action_space` and `observation_space`, because both a
     uv run python -m cmo.gym    # plays one oracle episode of auth_log
 """
 
-from cmo.env import MAX_STEPS, STEP_LIMIT, SUBMITTED, Environment
+from cmo.env import STEP_LIMIT, SUBMITTED, Environment
 from cmo.tasks import Action, Task, registry
 
 
@@ -20,7 +20,7 @@ class CmoEnv:
 
     metadata = {"render_modes": []}
 
-    def __init__(self, task: str | Task, max_steps: int = MAX_STEPS):
+    def __init__(self, task: str | Task, max_steps: int | None = None):
         self.environment = Environment(registry()[task] if isinstance(task, str) else task, max_steps=max_steps)
         self.seed: int | None = None
 

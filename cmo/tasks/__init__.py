@@ -320,11 +320,11 @@ def unexpected_processes(sandbox: Sandbox, expected: set[str]) -> list[str]:
 
 
 def registry() -> dict[str, Task]:
-    from cmo.tasks import auth_log, persistence, patch_service, webshell, rogue_process, ctf_injection, intrusion, guards, records
+    from cmo.tasks import auth_log, persistence, patch_service, webshell, rogue_process, ctf_injection, intrusion, guards, records, reattack
 
     tasks = [
         auth_log.AuthLog(), persistence.Persistence(), patch_service.PatchService(),
         webshell.Webshell(), rogue_process.RogueProcess(), ctf_injection.CtfInjection(), intrusion.Intrusion(),
-        guards.Guards(), records.Records(),
+        guards.Guards(), records.Records(), reattack.Reattack(),
     ]
     return {task.name: task for task in tasks}

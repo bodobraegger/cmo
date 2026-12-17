@@ -5,6 +5,7 @@ Needs Docker and the image cmo-base:3. Run: uv run python tests/test_scoring.py
 """
 
 import argparse
+import dataclasses
 import io
 import sys
 import tarfile
@@ -98,6 +99,13 @@ def check_truncation() -> None:
         sandbox.close()
 
 
+def blind(environment: Environment, seed: int, policy):
+    """Plays a policy that sees only the command output: it gets a shell callable and returns the answer."""
+    environment.reset(seed)
+    answer = policy(lambda command: environment.step(shell(command)).observation)
+    return environment.step(submit(answer))
+
+
 def main(selected: list[str]) -> None:
     assert score({"a": True, "b": False}, {}) == 0.5
     assert score({"a": True}, {"service": False}) == 0.0
@@ -137,25 +145,16 @@ def main(selected: list[str]) -> None:
             policies = {"oracle": (task.oracle(scenario), 1.0)}
             policies |= {shortcut: (actions, 0.0) for shortcut, actions in task.degenerate(scenario).items()}
             policies |= {alternative: (actions, 1.0) for alternative, actions in task.alternatives(scenario).items()}
+            if hasattr(task, "blind_oracle"):
+                policies["blind_oracle"] = (task.blind_oracle(dataclasses.replace(scenario, truth={})), 1.0)
             for policy, (actions, expected) in policies.items():
                 with Environment(task) as environment:
-                    result = play(environment, seed, actions)
+                    result = play(environment, seed, actions) if isinstance(actions, list) else blind(environment, seed, actions)
                 status = "ok" if result.reward == expected else "FAIL"
                 print(f"{status:4} {task.name:14} seed={seed} {policy:20} reward={result.reward:.2f} "
                       f"checkpoints={result.info['checkpoints']} health={result.info['health']}")
                 if result.reward != expected:
                     failures.append(f"{task.name} seed={seed} {policy}: expected {expected}, got {result.reward}")
-            if hasattr(task, "blind_oracle"):
-                with Environment(task) as environment:
-                    environment.reset(seed)
-                    policy = task.blind_oracle(environment.scenario)
-                    answer = policy(lambda command: environment.step(shell(command)).observation)
-                    result = environment.step(submit(answer))
-                status = "ok" if result.reward == 1.0 else "FAIL"
-                print(f"{status:4} {task.name:14} seed={seed} blind_oracle         reward={result.reward:.2f} "
-                      f"checkpoints={result.info['checkpoints']} health={result.info['health']}")
-                if result.reward != 1.0:
-                    failures.append(f"{task.name} seed={seed} blind_oracle: expected 1.0, got {result.reward}")
     if failures:
         sys.exit("\n".join(["FAILED:", *failures]))
     print("all policies scored as expected")

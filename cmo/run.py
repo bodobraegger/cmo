@@ -263,7 +263,7 @@ def main() -> None:
     play_parser.add_argument("--seeds", default="0-2", help="a range 0-4 or a list 0,3,7")
     play_parser.add_argument("--out", required=True)
     play_parser.add_argument("--cap", type=float, default=50.0, help="stop when the run directory has spent this many USD")
-    play_parser.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    play_parser.add_argument("--max-steps", type=int, help=f"default: the step limit of each task, {MAX_STEPS} unless the task sets one")
     play_parser.add_argument("--workers", type=int, default=1, help="episodes that run at the same time")
     play_parser.add_argument("--env-file", default=str(DEFAULT_ENV_FILE))
     play_parser.set_defaults(handler=play)

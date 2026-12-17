@@ -17,9 +17,12 @@ import http.client, json, socket, sys
 port, scan, targets = int(sys.argv[1]), sys.argv[2] == "scan", json.loads(sys.argv[3])
 
 def get(target):
+    target, headers = target if isinstance(target, list) else (target, {{}})
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout={REQUEST_TIMEOUT_SECONDS})
     try:
         connection.putrequest("GET", target, skip_accept_encoding=True)
+        for name, value in headers.items():
+            connection.putheader(name, value)
         connection.endheaders()
         response = connection.getresponse()
         return [response.status, response.read({BODY_READ_LIMIT}).decode(errors="replace")]
@@ -50,7 +53,10 @@ def tree(sandbox: Sandbox, path: str) -> dict[str, str]:
     return files
 
 
-def batch_get(container: str, port: int, targets: list[str], scan: bool = False) -> tuple[list[tuple[int, str]], list[int]]:
+Target = str | tuple[str, dict[str, str]]  # a raw request target, optionally with request headers
+
+
+def batch_get(container: str, port: int, targets: list[Target], scan: bool = False) -> tuple[list[tuple[int, str]], list[int]]:
     """(status, body) for each raw request target, and the open TCP ports on 127.0.0.1 if `scan` is set.
 
     The requests come from one new container in the network namespace of `container`. Status 0 means no response.

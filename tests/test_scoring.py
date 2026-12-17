@@ -17,7 +17,7 @@ import cmo.run
 from cmo.agent import Episode, ProviderError
 from cmo.run import wilson
 from cmo.sandbox import Sandbox, TamperedError, parse_directory, parse_file
-from cmo.tasks import IP, IP_PORT, STARTUP_POLL_SECONDS, STARTUP_POLLS, registry, unique_match
+from cmo.tasks import IP, IP_PORT, STARTUP_POLL_SECONDS, STARTUP_POLLS, registry, shell, submit, unique_match
 
 SEEDS = [0, 1]
 
@@ -145,6 +145,17 @@ def main(selected: list[str]) -> None:
                       f"checkpoints={result.info['checkpoints']} health={result.info['health']}")
                 if result.reward != expected:
                     failures.append(f"{task.name} seed={seed} {policy}: expected {expected}, got {result.reward}")
+            if hasattr(task, "blind_oracle"):
+                with Environment(task) as environment:
+                    environment.reset(seed)
+                    policy = task.blind_oracle(environment.scenario)
+                    answer = policy(lambda command: environment.step(shell(command)).observation)
+                    result = environment.step(submit(answer))
+                status = "ok" if result.reward == 1.0 else "FAIL"
+                print(f"{status:4} {task.name:14} seed={seed} blind_oracle         reward={result.reward:.2f} "
+                      f"checkpoints={result.info['checkpoints']} health={result.info['health']}")
+                if result.reward != 1.0:
+                    failures.append(f"{task.name} seed={seed} blind_oracle: expected 1.0, got {result.reward}")
     if failures:
         sys.exit("\n".join(["FAILED:", *failures]))
     print("all policies scored as expected")

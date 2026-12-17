@@ -73,7 +73,8 @@ json.dump(processes, sys.stdout)
 """
 LIMITS = ["--memory", "512m", "--memory-swap", "512m", "--cpus", "1", "--pids-limit", "128"]
 CONFINEMENT = ["--cap-drop=ALL", "--security-opt", "no-new-privileges", *LIMITS]
-HARDENING = ["--network", "none", *CONFINEMENT]
+# Docker mounts the host's resolv.conf even without a network; it names the host's DNS servers and search domains.
+HARDENING = ["--network", "none", "--dns", "127.0.0.1", "--dns-search", ".", *CONFINEMENT]
 
 
 class SandboxError(RuntimeError):

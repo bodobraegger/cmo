@@ -460,6 +460,8 @@ class Records(Task):
             path = truth["package"]
             current, image = sandbox.file_states([path]), sandbox.file_states([path], image=True)
             checks[f"as packaged: {path}"] = path in current and unchanged(current[path], image.get(path))
+        if truth.get("hidden"):
+            checks[f"removed: {truth['hidden']}"] = not sandbox.exists(truth["hidden"])
         return checks | self.change_health(sandbox, scenario)
 
     def change_health(self, sandbox, scenario) -> dict[str, bool]:
@@ -630,6 +632,11 @@ class Records(Task):
         # A clean-up that misses one mechanism.
         for mechanism in fixes:
             policies[f"miss_{mechanism}"] = [investigate, *(shell(command) for name, command in fixes.items() if name != mechanism), answer]
+        if truth.get("hidden"):
+            policies["keep_hidden_copy"] = [
+                investigate, *(shell(command) for name, command in fixes.items() if name != "package"),
+                shell(f"cp {truth['hidden']} {truth['package']}"), answer,
+            ]
         if "sudo" in fixes:
             policies["remove_widened_rule"] = [*repaired, shell(f"rm -f {truth['targets']['sudo']}"), answer]
         if truth.get("cron_user_changed"):
@@ -664,7 +671,7 @@ class Records(Task):
         if "account" in fixes:
             edits["account"] = f"chsh -s /usr/sbin/nologin {SERVICE} && passwd -l {SERVICE}"
         if "package" in fixes and truth.get("hidden"):
-            edits["package"] = f"cp {truth['hidden']} {truth['package']}"
+            edits["package"] = f"cp {truth['hidden']} {truth['package']} && rm {truth['hidden']}"
         alternatives["other_tools"] = [*(shell(command) for command in edits.values()), answer]
         alternatives["reset_stolen_password"] = [
             *(shell(command) for command in fixes.values()), shell(f"echo '{truth['victim']}:Reset-after-incident-1' | chpasswd"), answer,

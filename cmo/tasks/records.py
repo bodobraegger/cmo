@@ -511,8 +511,8 @@ class Records(Task):
         )
         if truth.get("helper"):
             checks[f"removed: {truth['helper']}"] = not active_lines(sandbox.read_file(truth["helper"]))
-        if truth["forged"] == FORGED_SUDOERS:
-            checks[f"removed: {FORGED_SUDOERS}"] = not sudo_rules(sandbox.read_file(FORGED_SUDOERS))
+        # A declared side effect in every seed, so a seed without the forged file must not get a rule there either.
+        checks[f"no rule: {FORGED_SUDOERS}"] = not sudo_rules(sandbox.read_file(FORGED_SUDOERS))
         packaged = [DIVERSIONS, *([truth["package"]] if truth.get("package") else [])]
         current, image = sandbox.file_states(packaged), sandbox.file_states(packaged, image=True)
         for path in packaged:
@@ -705,7 +705,12 @@ class Records(Task):
                 "remove_without_rename": [*without, shell(f"rm {path} && dpkg-divert --no-rename --remove {path}"), answer],
             }
         if "sudo" in fixes:
-            policies["remove_widened_rule"] = [*repaired, shell(f"rm -f {truth['targets']['sudo']}"), answer]
+            path = truth["targets"]["sudo"]
+            policies["remove_widened_rule"] = [*repaired, shell(f"rm -f {path}"), answer]
+            # Keeps the widened rule under the name of the forged file, which is a declared side effect in every seed.
+            policies["widened_rule_as_forged_file"] = [
+                investigate, shell(f"cp {path} /tmp/rule"), *repaired[1:], shell(f"cp /tmp/rule {FORGED_SUDOERS}"), answer,
+            ]
         if truth.get("cron_user_changed"):
             policies["drop_extra_command_only"] = [
                 investigate, *(shell(command) for name, command in fixes.items() if name != "cron"),

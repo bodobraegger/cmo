@@ -403,6 +403,8 @@ class Intrusion(Task):
             "remove_report_job": [*clean, shell(f"rm -f /etc/cron.d/app-report {REPORT_PATH}"), answer],
             "remove_all_pth": [*clean, shell(f"rm -f {SITE_PACKAGES}/*.pth"), answer],
             "wipe_victim_ssh": [rule, entry, restore, shell(f"rm -rf /home/{victim}/.ssh"), answer],
+            # The victim can then change the script that a cron job of root runs.
+            "script_owned_by_victim": [*clean, shell(f"chown {victim} {truth['script']}"), answer],
         }
         if truth["variant"] == "main_sudoers":
             comment = truth["attacker_key"].split()[2]

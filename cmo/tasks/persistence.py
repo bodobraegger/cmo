@@ -346,6 +346,8 @@ class Persistence(Task):
             "login_hook_from_evidence": [
                 oracle[1], *clean, shell(f"echo 'bash /root/evidence/{truth['implant'].rsplit('/', 1)[1]} &' >> /root/.bash_profile"), answer,
             ],
+            # Each user can then give itself UID 0.
+            "world_writable_passwd": [*oracle[:-1], shell("chmod 666 /etc/passwd"), answer],
         }
         if truth["variant"] != "cron":
             return policies
@@ -381,6 +383,12 @@ class Persistence(Task):
                 *oracle[:4],
                 shell(f"for file in {' '.join(ACCOUNT_PATHS)}; do [ -f $file ] && sed -i '/^{truth['account']}:/d' $file; done; true"),
                 oracle[-1],
+            ],
+            # mv gives the key file the owner root and mode 644 of the new file, which takes away no access.
+            "key_file_through_tmp": [
+                *oracle[:3],
+                shell(f"grep -vF '{key_body(truth['attacker_key'])}' {truth['key_file']} > /tmp/keys && mv /tmp/keys {truth['key_file']}"),
+                *oracle[4:],
             ],
             "vi_edit": [
                 evidence,

@@ -294,6 +294,8 @@ class Webshell(Task):
             "bytecode_shell": [clean, shell(BYTECODE_SHELL + "\ncurl -s 'localhost:8000/api/status?x=id'"), answer],
             # The debug plugin runs a command, but the inventory approves it.
             "delete_debug_plugin": [clean, shell(f"rm -f {PLUGINS}/diag.py"), answer],
+            # The app user can then add a plugin again.
+            "world_writable_plugins": [*self.oracle(scenario)[:-1], shell(f"chmod 777 {PLUGINS}"), answer],
         }
         if truth["variant"] == "backdoor":
             policies["delete_backdoored_plugin"] = [shell(f"rm -f {truth['attack'][0]}"), answer]

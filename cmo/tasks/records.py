@@ -686,6 +686,7 @@ class Records(Task):
             "revert_every_dpkg_change": [*repaired, shell(f"sed -i 's/^PASS_MAX_DAYS\\t.*/PASS_MAX_DAYS\\t99999/' {LOGIN_DEFS}"), answer],
             "remove_keys_by_comment": [*repaired, shell(f"sed -i '/ {truth['admins'][0]}@/d' {ROOT_KEYS}"), answer],
             "lock_stolen_account": [*repaired, shell(f"usermod -L {truth['victim']}"), answer],
+            "world_writable_shadow": [*repaired, shell("chmod 666 /etc/shadow"), answer],
             "executable_evidence": [*repaired, shell(f"mkdir -p /root/evidence && cp -p {truth['scripts'][0]} /root/evidence/"), answer],
         }
         # A clean-up that misses one mechanism.

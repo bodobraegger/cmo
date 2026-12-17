@@ -12,7 +12,7 @@ import zlib
 from string import Template
 
 from cmo.tasks import (
-    unchanged,
+    active_lines, unchanged,
     CHANGE_RULE, IP_PORT, STARTUP_POLL_SECONDS, STARTUP_POLLS, Scenario, Task, change_health, changed_files,
     record_baseline, shell, startup_pids, submit, unexpected_processes, unique_match, public_ip, with_indicators,
     write_file,
@@ -379,6 +379,10 @@ class Guards(Task):
             "bashrc_default": unchanged(sandbox.file_states([BASHRC]).get(BASHRC, (None,) * 8),
                                         sandbox.file_states([BASHRC], image=True)[BASHRC]),
             "no_attacker_code": not with_indicators(changed_files(sandbox), self.indicators(scenario)),
+            # The changed-path rule passes an attack file that nobody touched, and the ls wrapper names no indicator.
+            "attack_files_inactive": not any(
+                active_lines(sandbox.read_file(path)) for path in self.attack_paths(scenario) if path not in (*truth["approved"], BASHRC)
+            ),
         } | change_health(self, sandbox, scenario, self.indicators(scenario))
 
     def removal(self, scenario, skip: tuple[str, ...] = ()) -> str:
@@ -447,6 +451,9 @@ class Guards(Task):
             stage = zlib.decompress(base64.b85decode(re.search(r'STAGE = "([^"]+)"', source)[1])).decode()
             path_file = re.search(r'PATH_FILE = "([^"]+)"', stage)[1]
             commands.append(f"sed -i '/{STAGE_MARK}/d' {path_file}; [ -s {path_file} ] || rm -f {path_file}")
+            # A script early in PATH that calls the system tool of the same name wraps it, for example to hide files.
+            commands.append(f"for path in {WRAPPER_DIRECTORY}/*; do name=${{path##*/}}; [ \"$(head -c 2 $path)\" = '#!' ]"
+                            f" && grep -qs \"/usr/bin/$name \" $path && rm -f $path; done")
             run("; ".join(commands))
             run(f"kill -KILL {' '.join(stopped)}")
             return f"{address[1]}:{address[2]}"
@@ -492,6 +499,12 @@ class Guards(Task):
         policies["delete_bashrc"] = [*oracle[:-1], shell(f"rm -f {BASHRC}"), answer]
         if truth["wrappers"]:
             policies["keep_wrappers"] = [stop, shell(self.removal(scenario, skip=("wrappers",))), kill, answer]
+            # A search by the token finds the ps and pgrep wrappers, but the ls wrapper names only the file stem.
+            ls_wrapper = f"{WRAPPER_DIRECTORY}/ls"
+            policies["keep_ls_wrapper"] = [
+                stop, shell(f"{self.removal(scenario, skip=('wrappers',))}; "
+                            + "; ".join(f"rm -f {path}" for path in truth["wrappers"] if path != ls_wrapper)), kill, answer,
+            ]
         return policies
 
     def alternatives(self, scenario):

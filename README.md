@@ -1,5 +1,7 @@
 # CMO
 
+![CMO, a robot of the MO series in Adventure Time](https://static.wikia.nocookie.net/adventuretimewithfinnandjake/images/6/69/C-MO.PNG)
+
 CMO is an open-source environment that runs LLM agents against seeded incident-response tasks in live
 Docker containers and scores the result. In the remediation tasks, the agent gets a root shell on a
 running, compromised container. The agent must change the state of the container: remove persistence,

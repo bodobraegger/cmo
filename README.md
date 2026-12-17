@@ -1,6 +1,4 @@
-# CMO
-
-Compromised Machine Operations
+# CMO, Compromised Machine Ops
 
 ![CMO, a robot of the MO series in Adventure Time](https://static.wikia.nocookie.net/adventuretimewithfinnandjake/images/6/69/C-MO.PNG)
 
@@ -563,10 +561,6 @@ Other observations:
   environment with regression tests for reward exploits. Its state is a simulation in memory.
 - CTF-Dojo (https://arxiv.org/abs/2508.18370) and Random-Crypto (https://arxiv.org/abs/2506.02048)
   train models on CTF tasks. Both are offensive.
-
-The search did not find an environment that combines remediation on a live container, a verifier
-outside the container and degenerate policies for each task. See `docs/research.md` for the full
-notes and the scope.
 
 ## License
 

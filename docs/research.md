@@ -1,6 +1,6 @@
 # Prior work and scope
 
-Research date: 2026-12-14. "Not found" means only that the search did not find it.
+Research date: 2026-12-14. 
 
 ## Existing work
 
@@ -39,7 +39,7 @@ Research date: 2026-12-14. "Not found" means only that the search did not find i
 - CVE-Bench has 40 critical web CVEs and graders for 8 attack outcomes, and it runs on Inspect.
   It is offensive. https://github.com/uiuc-kang-lab/cve-bench
 - BountyBench has 25 systems, 40 bounties, and Detect, Exploit and Patch tasks. A patch passes
-  when the invariants (tests) pass and the exploit verifier fails. The search found no
+  when the invariants (tests) pass and the exploit verifier fails. I found no
   reset/step API. https://arxiv.org/abs/2505.15216
 
 ### Defensive benchmarks
@@ -87,7 +87,7 @@ Each part exists in some project:
 - "Tests pass and exploit fails": BountyBench.
 - Anti-cheat checks: SOC-Triage-Gym, CyberSecurity_OWASP.
 
-The search did not find the combination of these parts for incident response on a live system:
+My search did not find the combination of these parts for incident response on a live system:
 
 1. The agent acts with a shell on a running, compromised container (persistence, processes,
    web root, service code). In the defensive work above, the agent queries logs (Cyber

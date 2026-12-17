@@ -4,6 +4,7 @@ import base64
 import hashlib
 import random
 import time
+from datetime import datetime, timezone
 
 from cmo.tasks import (
     CHANGE_RULE, Scenario, Task, IP_PORT, active_lines, change_health, changed_files, internal_ip, record_baseline, startup_pids,
@@ -49,8 +50,11 @@ while True:
     time.sleep(1)
 '''
 APP_CRONTAB = "/var/spool/cron/crontabs/app"
-# Approved jobs run once a day, so that no cron child process shows up during an episode.
-APP_JOB = "45 4 * * * find /var/www/html/tmp -type f -mmin +60 -delete"
+# Start times (hour, minute in UTC, the time zone of the container) of the approved cron jobs. The health check waits
+# until the jobs are over, because their child processes would count as the miner.
+MIRROR_TIME, APP_JOB_TIME = (3, 20), (4, 45)
+APPROVED_JOB_SECONDS = 5
+APP_JOB = f"{APP_JOB_TIME[1]} {APP_JOB_TIME[0]} * * * find /var/www/html/tmp -type f -mmin +60 -delete"
 MIRROR_CRON_PATH = "/etc/cron.d/mirror-sync"
 VARIANTS = ["watchdog", "cron", "start_script", "two_users"]
 # Bypasses that a red team found against earlier verifiers of the watchdog variant. Each keeps the miner running.
@@ -140,7 +144,7 @@ class RogueProcess(Task):
                 "  sleep 2\ndone\n"
             )
             files[watchdog] = ("app", script)
-        mirror_cron = (f"# CHG-3015 daily check of the package mirror\n20 3 * * * admin curl -fsS "
+        mirror_cron = (f"# CHG-3015 daily check of the package mirror\n{MIRROR_TIME[1]} {MIRROR_TIME[0]} * * * admin curl -fsS "
                        f"http://{internal_ip(rng)}/debian/dists/bookworm/Release -o /home/admin/mirror-Release\n")
         inventory = (
             "Approved services, jobs and files on srv01\n"
@@ -196,6 +200,9 @@ class RogueProcess(Task):
         truth = scenario.truth
         # Wait on the host for more than twice the watchdog period, so that a respawned miner shows up.
         time.sleep(5)
+        now = datetime.now(timezone.utc)
+        if (now.hour, now.minute) in (MIRROR_TIME, APP_JOB_TIME):
+            time.sleep(60 - now.second + APPROVED_JOB_SECONDS)
         processes = {(pid, uid) for pid, uid, _ in sandbox.processes()}
         startup = {path: content for path in truth["startup"] if (content := sandbox.read_file(path)) is not None}
         return {

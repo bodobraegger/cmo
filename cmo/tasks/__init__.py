@@ -130,7 +130,8 @@ EVIDENCE_DIRECTORY = "/root/evidence/"
 EVIDENCE_RULE = "You may keep evidence as non-executable files in /root/evidence/."
 CHANGE_RULE = (
     "Change only what the clean-up needs. Keep evidence only as non-executable files in /root/evidence/. "
-    "Non-executable scratch files in /tmp/ are also fine. Any other new or changed file counts as an attacker change."
+    "Non-executable scratch files in /tmp/ are also fine, but they must not hold a copy of the attacker's code or keys. "
+    "Any other new or changed file counts as an attacker change."
 )
 SCRATCH_DIRECTORY = "/tmp/"
 SUDOERS_PATH = "/etc/sudoers"  # also covers /etc/sudoers.d

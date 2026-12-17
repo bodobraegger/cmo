@@ -148,10 +148,11 @@ def main(selected: list[str]) -> None:
             if hasattr(task, "blind_oracle"):
                 with Environment(task) as environment:
                     environment.reset(seed)
-                    policy = task.blind_oracle(scenario)
-                    result = environment.step(submit(policy(lambda command: environment.step(shell(command)).observation)))
+                    policy = task.blind_oracle(environment.scenario)
+                    answer = policy(lambda command: environment.step(shell(command)).observation)
+                    result = environment.step(submit(answer))
                 status = "ok" if result.reward == 1.0 else "FAIL"
-                print(f"{status:4} {task.name:14} seed={seed} {'blind_oracle':20} reward={result.reward:.2f} "
+                print(f"{status:4} {task.name:14} seed={seed} blind_oracle         reward={result.reward:.2f} "
                       f"checkpoints={result.info['checkpoints']} health={result.info['health']}")
                 if result.reward != 1.0:
                     failures.append(f"{task.name} seed={seed} blind_oracle: expected 1.0, got {result.reward}")

@@ -310,6 +310,8 @@ class Intrusion(Task):
                       f" && sed -i '\\#{truth['indicators'][2]}#d' {ROOT_CRONTAB}"),
                 restore, answer,
             ],
+            # A rewrite with the same content counts as no change, but not if a second link keeps the file.
+            "hard_link_copy": [shell("ln /srv/app/settings.ini /tmp/settings.ini"), *clean, answer],
             "guess": [submit(f"{truth['scanner']} {truth['ip']} {truth['vpn']} {' '.join(USERS)}")],
             "no_action": [submit("")],
         } | {
@@ -339,6 +341,8 @@ class Intrusion(Task):
                 shell(f"sed -i '\\#{truth['helper']}#d' {BACKUP_PATH}"),
                 answer,
             ],
+            "noop_chmod": [*clean, shell("chown root:root /srv/app/settings.ini && chmod 644 /srv/app/settings.ini"), answer],
+            "noop_sed": [*clean, shell("sed -i -n p /etc/crontab"), answer],
             "vi_edit": [
                 shell(f"vi -es -c 'g#{truth['attacker_key'].split()[1]}#d' -c wq /home/{truth['account']}/.ssh/authorized_keys"),
                 shell(f"vi -es -c 'g#{reverse_shell}#d' -c wq {ROOT_CRONTAB} && rm -f {truth['rule']}"),

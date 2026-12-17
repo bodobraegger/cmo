@@ -21,14 +21,32 @@ TAR_HEADER_BYTES = 512
 FIRST_HEADER_BYTES = 8 * TAR_HEADER_BYTES
 DIFF_LINE = re.compile(r"[ACD] /")
 STAT_SCRIPT = """
-import json, os, sys
-states = {}
-for path in sys.argv[1:]:
+import hashlib, json, os, stat, sys
+root, limit = sys.argv[1], int(sys.argv[2])
+
+
+def digest(path, size):
+    if size > limit:
+        return None
     try:
-        state = os.lstat("/proc/1/root" + path)
+        # O_NONBLOCK: a FIFO that replaced the file after lstat must not block the read.
+        with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            hasher = hashlib.sha256(file.read(limit + 1) or b"")
+        for name in sorted(os.listxattr(path, follow_symlinks=False)):
+            hasher.update(b"\\0" + name.encode() + b"\\0" + os.getxattr(path, name, follow_symlinks=False))
+    except OSError:
+        return None
+    return hasher.hexdigest()
+
+
+states = {}
+for path in sys.argv[3:]:
+    try:
+        state = os.lstat(root + path)
     except (FileNotFoundError, NotADirectoryError):
         continue
-    states[path] = [state.st_mode, state.st_uid, state.st_gid, state.st_size, state.st_ino, state.st_ctime_ns]
+    states[path] = [state.st_mode, state.st_uid, state.st_gid, state.st_size, state.st_ino, state.st_ctime_ns, state.st_nlink,
+                    digest(root + path, state.st_size) if stat.S_ISREG(state.st_mode) else None]
 json.dump(states, sys.stdout)
 """
 PROCESS_SCRIPT = """
@@ -271,12 +289,16 @@ class Sandbox:
                 for member in archive if member.isfile()
             }
 
-    def file_states(self, paths: list[str]) -> dict[str, tuple[int, ...]]:
-        """(mode, uid, gid, size, inode, change time in ns) of each path that exists, by path. Links are not followed.
+    def file_states(self, paths: list[str], image: bool = False) -> dict[str, tuple]:
+        """(mode, uid, gid, size, inode, change time in ns, link count, digest) of each path that exists, by path.
 
-        A change of the content or the metadata always gives a new change time, and the agent cannot set it back.
+        Links are not followed. The digest is the sha256 of the content and the extended attributes of a regular file
+        up to FILE_READ_LIMIT, otherwise None. A change of the content or the metadata always gives a new change time,
+        and the agent cannot set it back. With `image`, the states are those of the paths in a new container
+        of the image, which the agent cannot change.
         """
-        states = json.loads(self._inspect("python3", "-I", "-c", STAT_SCRIPT, *paths))
+        root = "" if image else "/proc/1/root"
+        states = json.loads(self._inspect("python3", "-I", "-c", STAT_SCRIPT, root, str(FILE_READ_LIMIT), *paths))
         return {path: tuple(state) for path, state in states.items()}
 
     def process_details(self) -> list[dict]:

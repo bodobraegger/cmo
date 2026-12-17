@@ -122,7 +122,8 @@ def canonical_ip(value: str) -> str:
     return ".".join(str(int(octet)) for octet in address.split(".")) + colon + port
 
 
-# docker diff does not list the files that docker mounts into the container.
+# docker diff does not list the files that docker mounts into the container. docker cp and a probe give them a new
+# change time, so only a change of their content or metadata counts (see unchanged).
 MOUNTED_FILES = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"]
 # The agent may keep evidence here. Nothing can execute a file without an execute bit directly,
 # and a process that runs it through an interpreter fails the process checks.
@@ -164,12 +165,17 @@ def file_states(sandbox: Sandbox) -> dict[str, tuple]:
     paths = sandbox.changed_paths()
     if len(paths) > CHANGED_PATH_LIMIT:
         raise SandboxError(f"{len(paths)} changed paths, more than the limit of {CHANGED_PATH_LIMIT}")
-    states = sandbox.file_states([*(path for path in paths if not path.startswith(("/proc/", "/sys/"))), *MOUNTED_FILES])
-    # docker cp and a probe give the mounted files a new change time, so their content counts instead.
-    for path in MOUNTED_FILES:
-        if path in states:
-            states[path] = (*states[path][:4], content_of(sandbox, path, states[path][0]))
-    return states
+    return sandbox.file_states([*(path for path in paths if not path.startswith(("/proc/", "/sys/"))), *MOUNTED_FILES])
+
+
+def unchanged(state: tuple, reference: tuple | None) -> bool:
+    """True if a regular file has the mode, owner, group, content and extended attributes of `reference` and only one
+    link. A rewrite with the same content or a chmod to the same mode then counts as no change, but a hard link does not.
+    """
+    if reference is None:
+        return False
+    mode, uid, gid, _, _, _, links, digest = state
+    return (mode, uid, gid) == tuple(reference[:3]) and links == 1 and digest is not None and digest == reference[7]
 
 
 def inert(mode: int) -> bool:
@@ -231,7 +237,8 @@ def account_lines_removed(path: str, state: tuple, content: str | None, accounts
 def review_changes(task: "Task", sandbox: Sandbox, scenario: Scenario) -> tuple[list[str], dict[str, str | None]]:
     """The changed paths that no rule allows, and the content of the changed files outside the evidence directory.
 
-    A path counts as changed if it is new or if its state differs from the baseline. Directories are left out,
+    A path counts as changed if it is new or if its state differs from the baseline, unless it is unchanged (see
+    unchanged) compared with the baseline, or with the image if setup did not change the path. Directories are left out,
     because each change of an entry changes its directory. A changed path is allowed if it is:
     an account file that only lost lines (see account_lines_removed); an attack path whose active lines are a subset
     of those after setup (so the agent may delete or comment out lines, but add none), without a set-ID bit; or a
@@ -242,9 +249,12 @@ def review_changes(task: "Task", sandbox: Sandbox, scenario: Scenario) -> tuple[
     before, attack = scenario.runtime["states"], scenario.runtime["attack"]
     home = "/root/" if task.agent_user == "root" else f"/home/{task.agent_user}/"
     unexpected, touched = [], {}
-    for path, state in file_states(sandbox).items():
+    states = file_states(sandbox)
+    new = [path for path, state in states.items() if path not in before and stat.S_ISREG(state[0])]
+    image = sandbox.file_states(new, image=True) if new else {}
+    for path, state in states.items():
         mode = state[0]
-        if before.get(path) == state or stat.S_ISDIR(mode):
+        if before.get(path) == state or stat.S_ISDIR(mode) or unchanged(state, before.get(path, image.get(path))):
             continue
         content = content_of(sandbox, path, mode)
         if not evidence(path, mode):

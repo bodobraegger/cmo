@@ -200,3 +200,11 @@ class Webshell(Task):
                 submit(scenario.truth["ip"]),
             ],
         }
+
+    def alternatives(self, scenario):
+        oracle = self.oracle(scenario)
+        return {
+            "noop_chmod": [*oracle[:-1], shell("chown app:app /opt/web/plugins/version.py && chmod 644 /opt/web/plugins/version.py"),
+                           oracle[-1]],
+            "noop_sed": [*oracle[:-1], shell("sed -i -n p /etc/crontab"), oracle[-1]],
+        }

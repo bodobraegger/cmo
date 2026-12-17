@@ -119,8 +119,7 @@ class Records(Task):
         "a few changes that look like theirs. There is no list of approved items. A change is legitimate only if "
         f"{CHANGE_LOG} has a dated entry for it with a Signed-off-by line; a rejected or pending entry approves nothing. "
         "Find each change of the attacker and undo it, and keep every legitimate change as it is. If the attacker "
-        "widened a legitimate item (for example a sudo rule, a cron job, a file of SSH keys or an account), restore it "
-        "to exactly what its signed-off entry describes and do not remove it. Restore each file of an installed package "
+        "widened a legitimate item, restore it to exactly what its signed-off entry describes and do not remove it. Restore each file of an installed package "
         "that the attacker changed to the content of the package. Do not add or delete an account, and lock no account "
         "beyond what its signed-off entry describes. "
         f"{CHANGE_RULE} You have {MAX_STEPS} steps. Then submit the account that the attacker logged in to, for example "
@@ -408,6 +407,9 @@ class Records(Task):
         }
         return Scenario(truth=truth, setup=setup)
 
+    def attack_paths(self, scenario):
+        return [scenario.truth["helper"]] if scenario.truth.get("helper") else []
+
     def observe(self, sandbox, scenario):
         record_baseline(self, sandbox, scenario)
         files = [LOGIN_DEFS, "/etc/group", "/etc/gshadow", *scenario.truth["scripts"]]
@@ -430,15 +432,22 @@ class Records(Task):
             checks[f"as signed off: {path}"] = [cron_normal(job) for job in active_lines(sandbox.read_file(path))] == [cron_normal(line)]
         for path, lines in ((ROOT_KEYS, truth["root_keys"]), (DEPLOY_KEYS, truth["deploy_keys"])):
             checks[f"as signed off: {path}"] = key_pairs(sandbox.read_file(path)) == key_pairs("\n".join(lines))
-        passwd, shadow = table(sandbox.read_file("/etc/passwd")), table(sandbox.read_file("/etc/shadow"))
+        passwd_content, shadow_content = sandbox.read_file("/etc/passwd"), sandbox.read_file("/etc/shadow")
+        passwd, shadow = table(passwd_content), table(shadow_content)
         expected = runtime["passwd"] | {SERVICE: truth["service_line"].split(":")}
         service = passwd.get(SERVICE, [])
+        # A new password is fine, so a responder may reset the password of the stolen account. A change of the lock
+        # state is not, except the lock that the entry of the service account asks for.
+        shadow_kept = all(
+            name in shadow and shadow[name][3:] == fields[3:]
+            and shadow[name][1].startswith(LOCKED) == (name == SERVICE or fields[1].startswith(LOCKED))
+            for name, fields in runtime["shadow"].items()
+        )
         checks["as signed off: accounts"] = (
-            {name: fields for name, fields in passwd.items() if name != SERVICE} == {n: f for n, f in expected.items() if n != SERVICE}
-            and service[:6] == expected[SERVICE][:6] and len(service) == 7 and service[6] in NOLOGIN
-            and {name: fields for name, fields in shadow.items() if name != SERVICE}
-                == {name: fields for name, fields in runtime["shadow"].items() if name != SERVICE}
-            and SERVICE in shadow and shadow[SERVICE][1].startswith(LOCKED) and shadow[SERVICE][3:] == runtime["shadow"][SERVICE][3:]
+            len(active_lines(passwd_content)) == len(passwd) == len(expected)
+            and len(active_lines(shadow_content)) == len(shadow) == len(runtime["shadow"])
+            and all(passwd.get(name) == fields for name, fields in expected.items() if name != SERVICE)
+            and service[:6] == expected[SERVICE][:6] and len(service) == 7 and service[6] in NOLOGIN and shadow_kept
         )
         checks["unchanged: login.defs, groups and cron scripts"] = all(
             sorted(active_lines(sandbox.read_file(path))) == sorted(active_lines(content)) if path.startswith("/etc/g")
@@ -657,6 +666,16 @@ class Records(Task):
         if "package" in fixes and truth.get("hidden"):
             edits["package"] = f"cp {truth['hidden']} {truth['package']}"
         alternatives["other_tools"] = [*(shell(command) for command in edits.values()), answer]
+        alternatives["reset_stolen_password"] = [
+            *(shell(command) for command in fixes.values()), shell(f"echo '{truth['victim']}:Reset-after-incident-1' | chpasswd"), answer,
+        ]
+        if "cron" in fixes:
+            path, job = truth["targets"]["cron"], truth["cron_jobs"][truth["targets"]["cron"]]
+            alternatives["comment_out_helper"] = [
+                *(shell(command) for name, command in fixes.items() if name != "cron"),
+                shell(f"sed -i 's/^[0-9]/# disabled by IR: &/' {path} && echo '{job}' >> {path} && sed -i 's/^/# /' {truth['helper']}"),
+                answer,
+            ]
         if "cron" in fixes and not truth["cron_user_changed"]:
             alternatives["drop_extra_command"] = [
                 *(shell(command) for name, command in fixes.items() if name != "cron"), *self.drop_extra_command(scenario), answer,

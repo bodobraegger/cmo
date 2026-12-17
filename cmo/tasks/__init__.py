@@ -22,9 +22,9 @@ def submit(answer: str) -> Action:
     return {"tool": "submit", "answer": answer}
 
 
-def write_file(path: str, content: str, owner: str = "root", mode: str = "644") -> str:
+def write_file(path: str, content: str | bytes, owner: str = "root", mode: str = "644") -> str:
     """A bash snippet that writes `content` to `path`. Base64 avoids all quoting problems."""
-    encoded = base64.b64encode(content.encode()).decode()
+    encoded = base64.b64encode(content if isinstance(content, bytes) else content.encode()).decode()
     directory_owner = f"chown {owner}:{owner} \"$(dirname '{path}')\"\n" if owner != "root" else ""
     return (
         f"mkdir -p \"$(dirname '{path}')\"\n{directory_owner}"

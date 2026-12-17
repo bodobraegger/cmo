@@ -132,7 +132,8 @@ def main(selected: list[str]) -> None:
     for name, task in registry().items():
         if selected and name not in selected:
             continue
-        for seed in SEEDS:
+        # A task with attack variants declares seeds that cover each variant.
+        for seed in getattr(task, "scoring_seeds", SEEDS):
             scenario = task.generate(seed)
             policies = {"oracle": (task.oracle(scenario), 1.0)}
             policies |= {shortcut: (actions, 0.0) for shortcut, actions in task.degenerate(scenario).items()}

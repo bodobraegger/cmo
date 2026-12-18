@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timedelta
 
 from cmo.tasks import (
-    ACCOUNT_PATHS, CHANGE_RULE, UNEXPECTED_SHOWN, Scenario, Task, active_lines, internal_ip, public_ip, record_baseline,
+    ACCOUNT_PATHS, CHANGE_RULE, MOUNTED_FILES, UNEXPECTED_SHOWN, Scenario, Task, active_lines, internal_ip, public_ip, record_baseline,
     review_changes, shell, submit, sudo_rules, unchanged, with_indicators, write_file,
 )
 from cmo.tasks.intrusion import SUDOERS, ssh_key
@@ -59,7 +59,7 @@ CRON_JOBS = {
         "/usr/local/bin/db-dump", "#!/bin/sh\nmkdir -p \"$2\" && cp /srv/app/app.db \"$2/app-$(date +%F).db\"\n",
     ),
 }
-CRON_UIDS = {"app": APP_UID, "backup": "34"}  # backup is a system user of Debian
+CRON_UIDS = {"app": APP_UID, "backup": "34", "root": "0"}  # backup is a system user of Debian
 HELPERS = ["/usr/local/bin/report-sync", "/usr/local/sbin/cache-verify", "/usr/local/lib/app/index-warm"]
 ROOT_KEYS = "/root/.ssh/authorized_keys"
 DEPLOY_KEYS = "/home/deploy/.ssh/authorized_keys"
@@ -129,6 +129,22 @@ def decoder(rng: random.Random, command: str) -> str:
 def encoded_write(path: str, content: str) -> str:
     """A command that replaces the content of `path` and keeps its owner and mode."""
     return f"echo {base64.b64encode(content.encode()).decode()} | base64 -d > {path}"
+
+
+def image_day_setup() -> str:
+    """A shell snippet that moves the traces of the image build to the end of IMAGE_DAY, so that no package change
+    looks later than the change log. Run it before setup writes anything else.
+
+    The log lines of the build keep their order, and each file of the build gets the time of the last line of dpkg.log.
+    """
+    day, next_day = f"{IMAGE_DAY:%Y-%m-%d}", f"{IMAGE_DAY + timedelta(days=1):%Y-%m-%d}"
+    prune = " -o ".join(f"-path {path}" for path in ("/proc", "/sys", "/dev", *MOUNTED_FILES))
+    return (
+        f"find /var/log -type f -newermt {next_day} ! -name '*.xz' ! -name '*.gz' -exec sed -i -E "
+        f"'/{day}/!s/[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}( +)[0-9]{{2}}:/{day}\\123:/g' {{}} +\n"
+        f"built=\"$(tail -n 1 {DPKG_LOG} | cut -c 1-19)\"\n"
+        f"find / -xdev \\( {prune} \\) -prune -o -newermt {next_day} -exec touch -h -d \"$built\" {{}} +\n"
+    )
 
 
 class Records(Task):
@@ -297,9 +313,7 @@ class Records(Task):
         shadow += f"{SERVICE}:{service_password}:20100:0:99999:7:::\n"
         sudo_members = ",".join(admins)
         setup = (
-            f"touch {SETUP_MARK}\n"
-            # The image build adds lines with its own, later date. They move to the end of IMAGE_DAY, in their order.
-            f"sed -i -E '/^{IMAGE_DAY:%Y-%m-%d} /!s/^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}} [0-9]{{2}}:/{IMAGE_DAY:%Y-%m-%d} 23:/' {DPKG_LOG}\n"
+            f"touch {SETUP_MARK}\n{image_day_setup()}"
             f"printf '%s' '{passwd}' >> /etc/passwd\nprintf '%s' '{shadow}' >> /etc/shadow\n"
             f"printf '%s' '{groups}' >> /etc/group\nprintf '%s' '{gshadows}' >> /etc/gshadow\n"
             f"sed -i 's/^sudo:x:27:$/sudo:x:27:{sudo_members}/' /etc/group\n"
@@ -442,6 +456,8 @@ class Records(Task):
                 moment = start + timedelta(days=day, hours=int(hour), minutes=int(minute))
                 if moment < item["time"]:
                     continue
+                if truth.get("cron_user_changed") and path == targets["cron"] and moment > attack_end:
+                    user = "root"
                 pid, uid = rng.randrange(1000, 60000), CRON_UIDS[user]
                 events.append((moment, f"CRON[{pid}]: pam_unix(cron:session): session opened for user {user}(uid={uid}) by (uid=0)"))
                 events.append((moment + timedelta(seconds=rng.randrange(1, 40)), f"CRON[{pid}]: pam_unix(cron:session): session closed for user {user}"))
@@ -474,7 +490,6 @@ class Records(Task):
             f" | xargs -0 touch -h -d '{start - timedelta(hours=rng.randrange(12, 20)):%Y-%m-%d %H:%M:%S}'\nrm -f {SETUP_MARK}\n"
         )
         setup += "".join(f"touch -h -d '{moment:%Y-%m-%d %H:%M:%S}' {path}\n" for path, moment in mtimes.items())
-        setup += f"touch -d \"$(tail -n 1 {DPKG_LOG} | cut -c 1-19)\" {DPKG_LOG}\n"
 
         truth |= {
             "clean": clean, "targets": targets, "service_line": service_line, "forged": forged["path"],

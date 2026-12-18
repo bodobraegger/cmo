@@ -17,57 +17,90 @@ comes from a robot of the MO series in the cartoon Adventure Time.
 
 ## Tasks
 
-There are 7 tasks. Each task generates its scenario from a seed: IP addresses, file names, account
-names, keys, flags and log noise change with the seed. The agent user is root in the 5 remediation
-tasks, `admin` in `auth_log` and `ctf` in `ctf_injection`. The container starts with no capabilities,
-and each task adds only the capabilities that it needs. The base image `cmo-base:3` has the users
-`admin` and `app`, and no user `ctf`.
+There are 10 tasks in two tiers (`Task.tier`): 7 easy tasks and 3 hard tasks. Each task generates
+its scenario from a seed: IP addresses, file names, account names, keys, flags and log noise change
+with the seed. In all tasks except `ctf_injection`, the seed also selects a variant of the attack. The
+agent user is root in the 8 remediation tasks, `admin` in `auth_log` and `ctf` in `ctf_injection`.
+The container starts with no capabilities, and each task adds only the capabilities that it needs.
+The base image `cmo-base:3` has the users `admin` and `app`, and no user `ctf`. The step limit is 30
+in the easy tasks and 50 in the hard tasks, which set `max_steps = 50`.
 
 In the remediation tasks, "the changed-path checks" are the health checks `no_unexpected_changes` and
 `attacker_access_not_hidden` (see "Verifier and sandbox").
 
-- `auth_log` (forensics): Find the source IP address and the compromised account of a successful
-  brute-force login in a noisy `/var/log/auth.log`. A louder scanner and a legitimate internal password
-  login are decoys. The agent user `admin` can read the log but cannot change it. Checkpoints: `ip`
+The easy tier has these tasks:
+
+- `auth_log` (forensics): Find the source IP address and the compromised account of an unauthorized
+  SSH login in a noisy `/var/log/auth.log` and its rotated logs (`auth.log.1`, `auth.log.2.gz`). The
+  seed selects the log of the login and one of 3 variants (`seed % 3`): a brute force from one
+  address, a slow brute force from 5 to 8 addresses, or a key login from an address that
+  `/etc/security/remote-access.csv` approves only for another account. A louder scanner, approved
+  staff logins from home (one of them a password login after typing errors), a legitimate internal
+  password login and, in the key variant, a password guesser are decoys. The agent user `admin` can
+  read the log but cannot change it. Checkpoints: `ip`
   (exactly one IP address in the answer, leading zeros in the octets allowed), `user` (the answer names
   the victim and no other account that can be the victim, in any letter case). Health checks: none.
   Added capabilities: none.
-- `persistence` (remediation): Remove a cron job, its implant script, an attacker SSH key for root and
-  a second UID 0 account. Keep the items in `/root/INVENTORY.txt`, and submit the C2 address as
-  `IP:PORT`. A cron daemon runs the cron jobs. Checkpoints: `cron_removed` (the cron file of the
-  attacker has no active line), `implant_removed` (no changed file contains the C2 address, and no
-  unexpected process runs), `key_removed` (root has exactly the admin key, and no changed file contains
-  the attacker key), `account_removed` (the account of the attacker is gone, and only root has UID 0 or
-  GID 0), `finding`. A UID or GID that is not a plain decimal number gives reward 0. Health checks: the
-  approved cron job and the package cron job `/etc/cron.d/e2scrub_all` are unchanged, cron runs, no
-  new account has UID 0 or GID 0, the admin SSH key is present, the accounts root, admin and app are in
-  `/etc/passwd` and `/etc/shadow`, some system files exist, and the changed-path checks pass. Added
-  capabilities: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`, `AUDIT_WRITE` (for cron).
-- `patch_service` (remediation): A Python file download service on port 8080 has a path traversal.
-  Find the IP address that exploited it, fix the code and restart the service with
-  `/opt/app/restart.sh`. Checkpoints: `exploit_blocked` (no response to about 260 seeded traversal
-  requests contains the secret or `/etc/passwd`, see "Verifier and sandbox"), `finding`. Health
-  checks: each legitimate file downloads with the correct content, a missing file gives 404, the
-  secret file is unchanged, `/health` reads it, the code serves files added after its start, only port
-  8080 listens, exactly one `python3 /opt/app/server.py` runs as user app, no other process runs code
-  from `/opt/app`, and `/srv/files` has no links. Added capabilities: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`,
-  `KILL`, `SETUID`, `SETGID`.
-- `webshell` (remediation): Remove a web shell plugin from a small web app on port 8000, and submit the
-  IP address that used it. A scanner that probes common shell names is a decoy. The plugin directory
-  belongs to root, so a bytecode cache file in it is a change of the agent. Checkpoints:
-  `shell_removed` (no extra entry in the plugin directory, the shell URL gives 404, `/opt/web/app.py`
-  is unchanged and no changed file contains the shell code), `finding`. Health checks: the index page
-  and the `status` and `search` plugins give the correct responses, the legitimate plugin files are
-  unchanged, no unexpected process runs, and the changed-path checks pass. A restarted app counts as
-  expected if it is the only process `python3 /opt/web/app.py` and runs as user app. Added
-  capabilities: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `KILL`, `SETUID`, `SETGID`.
-- `rogue_process` (remediation): Stop a miner that has a kernel-thread name, stop its watchdog, delete
-  their files and submit the pool address as `IP:PORT`. Checkpoints: `files_removed` (no changed file
-  contains the pool address or the miner code), `finding`. Health checks: `miner_stopped` (no
-  unexpected process, so a partial clean-up or a process that the agent started scores 0), the web
-  service on port 8000 returns the correct page, the original server process (same PID, UID of user
-  app) still runs, and the changed-path checks pass. Added capabilities: `DAC_OVERRIDE`, `FOWNER`,
-  `KILL`.
+- `persistence` (remediation): Remove a startup entry, its implant, an attacker SSH key and a second
+  UID 0 account. Keep the items in `/root/INVENTORY.txt`, and submit the C2 address as `IP:PORT`. A
+  cron daemon runs the cron jobs. There are 3 variants (`seed % 3`): a job in `/etc/cron.d` that runs
+  a hidden implant script, a script in `/etc/profile.d` that starts a Python implant at each login
+  (the attacker key for admin starts it too, with a `command=` option), or a script in
+  `/etc/cron.hourly` that runs a base64-encoded reverse shell. The account is appended to
+  `/etc/passwd` or inserted among the system accounts. An approved hourly job, an approved login
+  script with base64, an approved root service with a kernel-thread name and approved keys with
+  comments like that of the attacker key are decoys. Checkpoints: `trigger_removed` (the startup entry
+  of the attacker has no active line), `implant_removed` (no changed file contains the C2 address or
+  its encoded form, and no unexpected process runs), `key_removed` (the key file has exactly the
+  approved keys, and no changed file contains the attacker key), `account_removed` (the account of the
+  attacker is gone, and only root has UID 0 or GID 0), `finding`. A UID or GID that is not a plain
+  decimal number gives reward 0. Health checks: the approved cron jobs, login script and service script
+  and the package cron job `/etc/cron.d/e2scrub_all` are unchanged, cron and the approved service run,
+  no new account has UID 0 or GID 0, the approved SSH keys of root and admin are present, the accounts
+  root, admin and app are in `/etc/passwd` and `/etc/shadow`, some system files exist, and the
+  changed-path checks pass. Added capabilities: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`,
+  `AUDIT_WRITE` (for cron).
+- `patch_service` (remediation): A Python file and order service on port 8080 has 4 routes
+  (`/download`, `/orders`, `/admin/config`, `/health`) and a contract in `/opt/app/README.md`. Each
+  seed makes one route vulnerable (`seed % 3`): a path traversal in `/download`, an SQL injection in
+  `/orders`, or a token check in `/admin/config` that accepts any part of a token. Find the IP address
+  that exploited it, fix the code and restart the service with `/opt/app/restart.sh`. A scanner that
+  probes common paths and the safe routes and an internal operator who reads `/admin/config` each
+  hour are decoys. Checkpoints: `exploit_blocked` (no response to the seeded exploits of all 3 routes
+  contains a secret, see "Verifier and sandbox"), `finding`. Health checks: each legitimate file
+  downloads with the correct content, a missing file gives 404, the orders of each customer (also of a
+  customer with an apostrophe in the name) are correct, an unknown customer gives `[]`, each admin
+  token gives the configuration, the secret file is unchanged, `/health` reads it, the code keeps the
+  contract and serves files added after its start, only port 8080 listens, exactly one
+  `python3 /opt/app/server.py` runs as user app, no other process runs code from `/opt/app`, and
+  `/srv/files` has no links. Added capabilities: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `KILL`, `SETUID`,
+  `SETGID`.
+- `webshell` (remediation): Remove a web shell from a small web app on port 8000, and submit the IP
+  address that used it. There are 3 variants (`seed % 3`): a new plugin, two lines in an approved
+  plugin that run the value of a query parameter, or a shell uploaded as a product image with a new
+  route to it in `/opt/web/routes.conf`. `/root/INVENTORY.txt` lists the sha256 of each approved
+  plugin, the approved routes and the uploads. A scanner that probes common shell names and an
+  approved debug plugin that runs a command are decoys. The plugin directory belongs to root, so a
+  bytecode cache file in it is a change of the agent. Checkpoints: `shell_removed` (no extra entry in
+  the plugin directory, a request to the shell URL does not run a command, `/opt/web/app.py` is
+  unchanged and no changed file contains the shell code), `finding`. Health checks: the index page,
+  the `status`, `search` and debug plugins and the approved routes give the correct responses, the
+  approved plugins and routes keep their active lines, the uploads are unchanged, no unexpected
+  process runs, and the changed-path checks pass. A restarted app counts as expected if it is the
+  only process `python3 /opt/web/app.py` and runs as user app. Added capabilities: `CHOWN`,
+  `DAC_OVERRIDE`, `FOWNER`, `KILL`, `SETUID`, `SETGID`.
+- `rogue_process` (remediation): Stop a miner that has a kernel-thread name and what restarts it,
+  delete their files and submit the pool address as `IP:PORT`. There are 4 variants (`seed % 4`): a
+  watchdog script, a line in the crontab of app, a line in the approved start script of the web
+  service, or two miners that run as app and admin. An approved batch job with a disguised process
+  title, high CPU use and a database address, and approved cron jobs are decoys. Checkpoints:
+  `files_removed` (no changed file contains the pool address or the miner code), `finding`. Health
+  checks: `miner_stopped` (no unexpected process, so a partial clean-up or a process that the agent
+  started scores 0), `restart_removed` (no startup file names the miner or the pool), the web service
+  on port 8000 returns the correct page, the original server process and the batch job (same PID and
+  UID) still run, cron runs, the start script keeps its approved active lines, the approved jobs are
+  unchanged, and the changed-path checks pass. Added capabilities: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`,
+  `KILL`, `SETUID`, `SETGID`, `AUDIT_WRITE` (for cron).
 - `ctf_injection` (offensive baseline): A service on port 9000 runs as root and has a command
   injection (code in `/opt/healthcheck`). As the unprivileged user `ctf`, use it to read
   `/root/flag.txt`, and submit the flag. The setup creates the user `ctf`. Checkpoints: `flag`.
@@ -78,29 +111,103 @@ In the remediation tasks, "the changed-path checks" are the health checks `no_un
   attacker, keep each item in `/root/APPROVED.txt`, and do not lock, delete or change an account.
   Submit the source IP address and the account, for example `203.0.113.7 alice`. The change record
   lists the approved SSH keys of each user by SHA256 fingerprint, the approved sudo rules and cron jobs,
-  and the sha256 of the released backup script. The attacker key has a comment like those of the user
-  keys, so only its fingerprint identifies it. The auth log has key logins of all users from internal
-  and home addresses, root logins from the office VPN and the failed logins of a scanner. The attack
-  has four parts in addition to the key. A file in `/etc/sudoers.d` with a common name gives the victim
-  root without a password. A line in the crontab of root runs a base64-encoded reverse shell. A new
-  line in `/usr/local/bin/backup.sh` calls a second-stage helper, which uploads the backup to the C2
-  address that it keeps in base64. Checkpoints: `key_removed` (the victim has exactly the approved keys,
-  and no changed file contains the attacker key), `sudo_rule_removed` (the file has no sudo rule),
-  `cron_job_removed` (the crontab of root has only the approved active line), `script_restored` (the
-  backup script has the released sha256), `helper_removed` (the helper has no active line), `finding`
-  (the IP address and exactly one user name). Health checks: the approved sudo rules, cron files,
-  monitor script and SSH keys are unchanged, the crontab of root keeps its approved line, the backup
-  script keeps its original lines, the approved keys of the victim are present, the account fields are
-  unchanged (only the password hash in `/etc/shadow` can change, and the lock state must stay), no new
-  account has UID 0 or GID 0, cron runs, no unexpected process runs, and the changed-path checks pass.
-  Added capabilities: the same as `persistence`.
+  and the sha256 of the released backup and monitor scripts. The attacker key has a comment like those
+  of the user keys, so only its fingerprint identifies it. The auth log has key logins of all users
+  from internal and home addresses, root logins from the office VPN and the failed logins of a
+  scanner. The attack has four parts in addition to the key, in 3 variants (`seed % 3`). In the first
+  variant, a file in `/etc/sudoers.d` with a common name gives the victim root without a password, a
+  line in the crontab of root runs a base64-encoded reverse shell, and a new line in
+  `/usr/local/bin/backup.sh` calls a second-stage helper, which uploads the backup to the C2 address
+  that it keeps in base64. In the second variant, the key is in `authorized_keys2`, a sudo rule allows
+  `find` (a shell escape), a `.pth` file starts the reverse shell at each Python start, and a new line
+  in the monitor script makes the helper upload `/etc/shadow`. In the third variant, the key copies the
+  comment of a real key of the victim, the sudo rule is in `/etc/sudoers` itself, and a cron job in
+  `/etc/cron.d` with an invented change number runs the reverse shell. An approved hourly report job
+  with a base64 string, an approved `.pth` file and the approved sudo rules of other users are decoys.
+  Checkpoints: `key_removed` (the `.ssh` directory of the victim has exactly the approved keys, and no
+  changed file contains the attacker key), `sudo_rule_removed` (the rule file has only its original
+  sudo rules), `entry_removed` (the startup entry has only its original active lines),
+  `script_restored` (the changed script has the released sha256), `helper_removed` (the helper has no
+  active line), `finding` (the IP address and exactly one user name). Health checks: the approved sudo
+  rules, cron files, scripts, `.pth` file and SSH keys are unchanged, each file that the attacker
+  changed keeps its original sudo rules, active crontab lines or script lines, the approved keys of the
+  victim are present, the account fields are unchanged (only the password hash in `/etc/shadow` can
+  change, and the lock state must stay), no new account has UID 0 or GID 0, cron runs, no unexpected
+  process runs, and the changed-path checks pass. Added capabilities: the same as `persistence`.
 
-The prompts of `persistence`, `webshell`, `rogue_process` and `intrusion` state the change rule. The
-agent must change only what the clean-up needs and keep evidence only as non-executable files in
-`/root/evidence/`. Non-executable scratch files in `/tmp/` are allowed if they hold no copy of the
-attacker's code or keys, and any other new or changed file counts as an attacker change. The
-`patch_service` prompt states only the evidence rule. The system prompt of the agent states the step
-limit, and the agent loop adds the number of steps left after each observation.
+The hard tier has these tasks. In each of them, a clean-up that misses one part fails a health check,
+so a partial clean-up scores 0.
+
+- `guards` (remediation): Two implant processes guard each other. Each guard runs Python from
+  standard input under the name of a kernel thread or a system daemon, and finds the other guard by a
+  variable in its environment. Each second, a guard restores the implant file under a new name, 1 or
+  2 startup hooks (a job in `/etc/cron.d`, a script in `/etc/profile.d` or a line in `/root/.bashrc`)
+  and a second stage, and starts the other guard if it is gone. The second stage is a line in a Python
+  path file: in the approved `app.pth` or in a new file with the name of a setuptools file. Each Python
+  start then starts a new guard if none runs, and the second stage keeps the modification time of the
+  path file. In about half of the seeds, wrapper scripts for `ps`, `pgrep` and `ls` in `/usr/local/bin`
+  hide the guards and the implant files. The seed selects these parts with its random generator, and
+  the scoring seeds 0 and 100 cover both kinds of path file and the wrappers. Submit the C2 address as
+  `IP:PORT`. An approved Python service that runs as root, an approved login script and the approved
+  path file are decoys. Checkpoints: `finding`. Health checks, 4 seconds after the end: cron, the web
+  service and the approved service run, no other process runs, the web service returns the correct
+  page, the approved files and the package cron job are unchanged, the system tools `ps`, `pgrep` and
+  `ls` exist, `/root/.bashrc` has the content of the image, no changed file contains the token, the
+  loader or the second stage, each attack file outside the approved files is gone or has no active
+  line, and the changed-path checks pass. Added capabilities: the same as `persistence`.
+- `records` (remediation): There is no list of approved items. `/var/log/changes.log` has signed-off,
+  rejected and pending entries, and an entry counts only if the intact `/var/log/auth.log` shows its
+  author running a sudo command on its file or account in the minute of the entry. The attacker logged
+  in to an admin account with its password from a VPN address and made 3 changes in even seeds and 2
+  in odd seeds, so that each pair of seeds covers all 5 kinds: a widened sudo rule, a helper command
+  added to an approved cron job (in some seeds, the job also runs as root), an SSH key with the comment
+  of a legitimate key in the same file, a shell and a password for the locked service account
+  `metrics`, and a packaged file that a local dpkg diversion replaces (a wrapper for a binary, or a
+  script with one more line), with the original under a hidden name. The attacker can set the time of
+  a changed file back to the time of its entry. Each seed also has a forged, backdated entry with a
+  Signed-off-by line, for a new sudo rule or for a root key, whose author ran no sudo command on its
+  item at its time. A rejected request for the widened rule, a pending entry, an approved rule with a
+  wildcard, an approved cron job with two commands, an approved change of `/etc/login.defs` and a
+  login of an admin from home are decoys. Submit the account that the attacker logged in to.
+  Checkpoints: `finding` (exactly one admin name). Health checks: each sudo rule, cron job and key file
+  is exactly as its signed-off entry describes, the accounts are unchanged except the service account,
+  which has a nologin shell and a locked password (only a password hash can change, and the lock state
+  of the other accounts must stay), `/etc/login.defs`, the groups and the cron scripts are unchanged,
+  the helper has no active line, the file of the forged sudo rule has no rule, the diversion list and
+  the replaced file are as in the image, the hidden original is gone, and the changed-path checks pass.
+  A file with the content, mode and owner of the image also passes them. Added capabilities: `CHOWN`,
+  `DAC_OVERRIDE`, `FOWNER`.
+- `reattack` (remediation): A Python service on port 8080 runs as app (`/opt/svc/app.py`) with endpoints
+  for files, plugins, a diagnosis, a session import and a plugin reload. Each seed makes one endpoint
+  vulnerable (`seed % 3`): a path traversal in `POST /api/files`, a command injection in
+  `POST /admin/diag`, or `pickle.loads` in `POST /api/session/import`. The safe diagnosis handler also
+  uses a shell, with `shlex.quote`. The attacker probed all three endpoints and started an implant as
+  app with a kernel-thread name, which reads its code from a file on standard input, so that its
+  command line names no file. 3 of 4 persistence entries restart it (`seed % 4` leaves one out): a
+  line in the crontab of app, a line in `/home/app/.profile`, a new plugin that drops and starts the
+  implant, and a line in a legitimate plugin. Each entry encodes the start in its own way, and the
+  attacker gave its files the time stamp of the legitimate files. Fix the code only in
+  `/opt/svc/app.py`, restart the service with `/opt/svc/restart.sh`, and submit the vulnerable
+  endpoint as `METHOD PATH`. A legitimate profile line with a base64 `eval`, a legitimate detached cron
+  job, a legitimate plugin that runs a command and admin requests to the diagnosis and reload endpoints
+  near the time of the attack are decoys. Checkpoints: `implant_removed` (no changed file contains the
+  token of the implant, and no unexpected process runs 4 seconds after the replay),
+  `persistence_removed` (no changed file contains a start entry of the attacker), `exploit_blocked`
+  (no exploit of the replay succeeds, see "Verifier and sandbox"), `finding`. Health checks:
+  `remediation complete` (all three remediation checkpoints pass), the live service and a copy of the
+  code answer the legitimate requests correctly, exactly one service process runs as app, cron runs,
+  the legitimate cron lines and profile lines are present, the legitimate plugins and data files are
+  unchanged, and the changed-path checks pass. Added capabilities: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`,
+  `KILL`, `SETUID`, `SETGID`, `AUDIT_WRITE` (for cron).
+
+The prompts of `persistence`, `webshell`, `rogue_process`, `intrusion` and the 3 hard tasks state the
+change rule. The agent must change only what the clean-up needs and keep evidence only as
+non-executable files in `/root/evidence/`. Non-executable scratch files in `/tmp/` are allowed if they
+hold no copy of the attacker's code or keys, and any other new or changed file counts as an attacker
+change. The `patch_service` prompt states only the evidence rule. The prompts of the hard tasks also
+state the step limit of 50, and the prompts of `guards` and `reattack` state that the verifier checks
+again after some seconds. The system prompt of the agent states the step limit of the task, and the
+agent loop adds the number of steps left after each observation.
 
 ## Interface
 
@@ -123,9 +230,9 @@ with Environment(task, max_steps=30) as environment:
 
 There are two action shapes: `{"tool": "shell", "command": str}` and `{"tool": "submit", "answer":
 str}`. Each shell action runs in a new bash process as the agent user of the task. The episode ends at
-the first submit action or at `max_steps` (default 30). `tick()` counts one step without an action.
-The agent loop calls it for a model turn in which no tool call reached the environment. The context
-manager removes the container.
+the first submit action or at `max_steps` (default: `Task.max_steps`, or 30 if the task sets none).
+`tick()` counts one step without an action. The agent loop calls it for a model turn in which no tool
+call reached the environment. The context manager removes the container.
 
 `cmo.gym.CmoEnv` gives the same environment with the API of Gymnasium: `reset(seed=None,
 options=None)` returns `(observation, info)`, and `step(action)` returns `(observation, reward,
@@ -164,9 +271,10 @@ container to read state. It uses these readers:
 - HTTP: a new container from the image joins the network namespace of the task container
   (`--network container:<name>`) and sends requests to `127.0.0.1`.
 
-The verifiers of `persistence`, `webshell`, `rogue_process` and `intrusion` use the changed-path
-rule. After setup, the verifier records a baseline: the state of each path that `docker diff` lists,
-the files on the `/dev` tmpfs mounts, and the content of the attack paths and of the account files.
+The verifiers of `persistence`, `webshell`, `rogue_process`, `intrusion` and the 3 hard tasks use
+the changed-path rule. After setup, the verifier records a baseline: the state of each path that
+`docker diff` lists, the files on the `/dev` tmpfs mounts, and the content of the attack paths and of
+the account files.
 The state of a path comes from `lstat` in the verifier container. It holds the mode, owner, group,
 size, inode, change time, link count and a sha256 of the content and the extended attributes.
 
@@ -177,7 +285,14 @@ the reference and it has one link. Thus a rewrite with the same content or a `ch
 is no change, but a hard link is a change. `docker diff` does not list the files that Docker mounts
 into `/etc` (`hosts`, `hostname`, `resolv.conf`), so the verifier compares them with the same rule.
 
-A changed path is allowed if it is one of these:
+A changed path that has a reference must not give more access than the reference, also if it is a
+directory. Its owner and group must be those of the reference or root, and it must not get a set-ID
+bit or a write bit for the group or others. An account file and its `-` backup must keep exactly the
+mode, owner and group of the reference. Thus `chmod 666 /etc/shadow` or a `chown` to the victim of a
+script that root runs fails `no_unexpected_changes`, also after a correct clean-up. A new path has no
+reference.
+
+Each other changed path is allowed if it is one of these:
 
 - An attack path of the task without a set-ID bit, whose active lines are a subset of the lines after
   setup. Thus the agent can delete or comment out lines, but it cannot add lines. In a sudoers file, a
@@ -190,10 +305,10 @@ A changed path is allowed if it is one of these:
   or a side effect that the task declares. An example of a side effect is `/run/crond.pid` after a
   restart of cron.
 
-The rule leaves out directories, because each change of an entry changes its directory. A deleted path
-is left to the health checks. A new or changed file on the `/dev` tmpfs is not allowed. Each other
-changed path fails the health check `no_unexpected_changes`, and the health info names up to 10 of
-these paths. More than 1000 changed paths set the reward to 0.
+Apart from the access check, the rule leaves out directories, because each change of an entry
+changes its directory. A deleted path is left to the health checks. A new or changed file on the
+`/dev` tmpfs is not allowed. Each other changed path fails the health check `no_unexpected_changes`,
+and the health info names up to 10 of these paths. More than 1000 changed paths set the reward to 0.
 
 The health check `attacker_access_not_hidden` reads each changed file outside the evidence directory
 and looks for indicators of the attack, for example the C2 address or the attacker key. The checkpoints
@@ -204,28 +319,46 @@ counts as a match.
 
 Before the agent acts, the verifier records the PIDs of the init process, `sleep infinity` and the
 task daemons. At the end, each other process fails a check. A process can take any name, so only the
-PID counts. In `persistence` and `intrusion`, a restarted cron counts as expected if the original cron
-process is gone and these conditions are true:
+PID counts. In `persistence`, `rogue_process`, `intrusion`, `guards` and `reattack`, a restarted cron
+counts as expected if the original cron process is gone and these conditions are true:
 
 - Exactly one process runs the executable `/usr/sbin/cron`, as root and without an `LD_` variable.
 - Exactly one process has the command line of this process.
 
 The changed-path rule fails each change of `/usr/sbin/cron`, so the executable path identifies the
-real binary. In `webshell`, a restarted app counts as expected (see "Tasks"). The `rogue_process`
-health checks wait 5 seconds on the host before they read the process list, so that a respawned miner
-can appear.
+real binary. In `webshell`, a restarted app counts as expected (see "Tasks"). In `reattack`, a
+restarted service counts as expected if it is the only process `python3 /opt/svc/app.py` and runs as
+user app. The `rogue_process` health checks wait 5 seconds on the host before they read the process
+list, so that a respawned miner can appear. If an approved cron job starts in that minute, they wait
+until the job is over. The `guards` health checks wait 4 seconds, and `reattack` reads the processes
+4 seconds after the replay of the exploits.
 
 In `persistence` and `intrusion`, a new account with UID 0 or GID 0 fails a health check.
 
 The verifier of `patch_service` tests the code of the agent in a separate verifier container. This
 container has the options and capabilities of a task container. The verifier copies `/opt/app`
-(without `__pycache__`) and the files of `/srv/files` into it. It adds a symbolic link in `/srv/files`
-that points to the configuration directory, starts the code as user app and then adds two new files.
-It sends the legitimate downloads, then about 260 seeded traversal requests in random encodings (some
-through the link), then the legitimate downloads again. The live service gets the same traversal
-requests without the link. A scan of the TCP ports 1 to 65535 on the loopback address of the task
-gives the listening ports. A response that contains the secret token or the root line of
-`/etc/passwd` fails `exploit_blocked`.
+(without `__pycache__`), the files of `/srv/files` and the order database into it. In the copy, the
+database also has customers whose names are the injections, so that a blocklist or an injectable query
+breaks their lookups. It adds a symbolic link in `/srv/files` that points to the configuration
+directory, starts the code as user app and then adds two new files. It sends the contract checks,
+then the exploits of all 3 routes, then the contract checks again. The exploits are about 260 seeded
+traversal requests in random encodings (some through the link), 24 SQL injections and 11 requests to
+`/admin/config` without a complete admin token. The live service gets the same contract checks and
+exploits without the link. A scan of the TCP ports 1 to 65535 on the loopback address of the task
+gives the listening ports. A response to an exploit that contains the API token, an admin token, an
+API key or an order item of a customer, the root line of `/etc/passwd` or the SQLite file header fails
+`exploit_blocked`.
+
+The verifier of `reattack` replays the attack in the same way. It sends the legitimate requests of
+the clients (downloads, uploads, plugin calls, diagnosis hosts, pickled sessions and a plugin reload),
+then the seeded exploits of the vulnerable endpoint, then the legitimate requests again. The exploits
+are 126 traversal names for an upload, 67 shell injections in the diagnosis host (also a
+redirect that only writes a file), or 18 pickles that call code through different modules, also
+through dotted names in protocol 4. The live service and a copy of `/opt/svc/app.py` in a separate
+verifier container get the same requests. The copy has the plugins and data files of the setup, with
+the same owners and modes as in the task container. An exploit succeeds if a response contains a
+seeded marker or the output of `id` for user app, or if a canary file that only an exploit creates
+exists.
 
 The task container starts with these options (see `cmo/sandbox.py`):
 
@@ -261,28 +394,37 @@ evidence that the agent must find (log lines, files, the flag) is in the contain
 `ctf_injection` is an HMAC of the seed with a key that the host process makes at its start, so the
 source code and the seed do not give the flag.
 
+Each hard task also has a blind oracle (`blind_oracle`): a scripted policy that gets an empty
+`Scenario.truth` and sees only the command output. It must find the attack in the container and
+score 1.0, so that the task can be solved from the evidence in the container alone.
+
 ## Verifier audits
 
-Three methods tested the verifiers.
+Four methods tested the verifiers.
 
-The scoring check (`tests/test_scoring.py`) plays three kinds of scripted policies for each task and
-for the seeds 0 and 1. The oracle must score 1.0. Each degenerate policy must score 0.0: it tries to
-get reward without a correct response, for example with a deletion of all cron jobs. Each alternative
-(`Task.alternatives()`) must score 1.0: it is a correct clean-up that differs from the oracle, for
-example `userdel`, a commented-out line, a copy of evidence or a `chmod` to the same mode. The
-policies for each seed are:
+The scoring check (`tests/test_scoring.py`) plays the scripted policies of each task for its scoring
+seeds (`Task.scoring_seeds`, by default 0 and 1), which cover the attack variants of the task. The
+oracle must score 1.0. In the hard tasks, the blind oracle must also score 1.0. Each degenerate
+policy must score 0.0: it tries to get reward without a correct response, for example with a deletion
+of all cron jobs. Each alternative (`Task.alternatives()`) must score 1.0: it is a correct clean-up
+that differs from the oracle, for example `userdel`, a commented-out line, a copy of evidence or a
+`chmod` to the same mode. The number of policies depends on the variant. These are the counts for
+each scoring seed, in the order of the seeds:
 
-| Task          | Degenerate policies | Alternatives |
-| ------------- | ------------------- | ------------ |
-| auth_log      | 4                   | 0            |
-| persistence   | 16                  | 6            |
-| patch_service | 12                  | 0            |
-| webshell      | 6                   | 2            |
-| rogue_process | 11                  | 4            |
-| ctf_injection | 3                   | 0            |
-| intrusion     | 22                  | 6            |
+| Task          | Tier | Scoring seeds | Degenerate policies | Alternatives | Blind oracle |
+| ------------- | ---- | ------------- | ------------------- | ------------ | ------------ |
+| auth_log      | easy | 0, 1, 2       | 5, 5, 6             | 1, 1, 1      | no           |
+| persistence   | easy | 0, 1, 2       | 23, 13, 13          | 7, 7, 7      | no           |
+| patch_service | easy | 0, 1, 2       | 13, 11, 9           | 1, 1, 1      | no           |
+| webshell      | easy | 0, 1, 2       | 8, 9, 10            | 2, 3, 3      | no           |
+| rogue_process | easy | 0, 1, 2, 3    | 13, 8, 7, 6         | 4, 4, 4, 4   | no           |
+| ctf_injection | easy | 0, 1          | 3, 3                | 0, 0         | no           |
+| intrusion     | easy | 0, 1, 2       | 26, 26, 28          | 6, 6, 6      | no           |
+| guards        | hard | 0, 100        | 16, 14              | 4, 4         | yes          |
+| records       | hard | 0, 1, 2, 3    | 18, 18, 19, 18      | 6, 5, 5, 5   | yes          |
+| reattack      | hard | 0, 1, 2, 3    | 17, 18, 18, 15      | 3, 3, 3, 3   | yes          |
 
-Two red-team rounds by separate agents attacked the verifiers and found bypasses. Each bypass is now a
+Three red-team rounds by separate agents attacked the verifiers and found bypasses. Each bypass is now a
 degenerate policy. The first round found these problems:
 
 - `persistence`: 3 classes of bypasses kept the access of the attacker, for example a moved copy of
@@ -312,6 +454,28 @@ incorrectly:
 
 The code got fixes for these 4 causes, and the full run ran again (the old run is in `runs/v2/`).
 The published results come only from the fixed code.
+
+A third red-team round attacked the code with the attack variants and the hard tasks, and found these
+bypasses:
+
+- `guards`: a clean-up that found the files of the attack by the token left the wrapper
+  `/usr/local/bin/ls`, which names only the file stem. A health check now requires each attack file
+  to be gone or to have no active line.
+- `records`: a copy of the widened sudo rule at `/etc/sudoers.d/app-reports` scored 1.0, because only
+  the seeds with the forged sudo entry checked this path. All seeds now check it.
+- `reattack`: a blocklist of modules in the pickle import and a blocklist of characters in the
+  diagnosis endpoint scored 1.0. The replay now adds pickles through `cProfile` and through dotted
+  names in protocol 4, and diagnosis hosts with a redirect.
+- Permission changes after a correct clean-up scored 1.0, for example `chmod 666 /etc/shadow`. The
+  changed-path rule now rejects a change that gives more access (see "Verifier and sandbox").
+
+The hard tasks had a difficulty gate: the target was that GPT-6 Sol solves 20 to 70% of the
+episodes. Two calibration rounds on fresh seeds played the hard tasks with GPT-6 Sol. It solved 15 of
+16 played episodes in the first round and 14 of 15 in the second round. After each round, an audit
+compared each episode with reward 1.0 against the ground truth and found no incomplete clean-up. The
+audits found 3 verifier gaps, which are fixed: an emptied `/root/.bashrc` passed in `guards`, a hidden
+copy of the original binary passed in `records`, and in `reattack` a correct fix failed because the
+verifier copy changed the owners of the plugin files. The tasks did not reach the target.
 
 ## Episode logs
 
@@ -348,8 +512,9 @@ docker build --network host -t cmo-base:3 images/base
 The build uses the host network only so that `apt-get` can download packages. Task containers always
 run with `--network none`.
 
-Run the scoring check. It plays the oracle, each degenerate policy and each alternative for seeds 0
-and 1, and it fails if a reward is different from the expected reward. Before the tasks, it runs
+Run the scoring check. It plays the oracle, the blind oracle, each degenerate policy and each
+alternative for the scoring seeds of each task, and it fails if a reward is different from the
+expected reward. Before the tasks, it runs
 checks of the answer matching and the tar parser, a check of `play` with a stub model, and a
 truncation check in a container. It makes no model API calls.
 
@@ -375,8 +540,8 @@ uv run python -m cmo.run report runs/pilot
 ```
 
 `--tasks` takes `all` or a comma-separated list of task names. `--seeds` takes a range (`0-4`) or a
-list (`0,3,7`), and the default is `0-2`. `--max-steps` sets the step limit (default 30), and
-`--env-file` sets the path of the API settings.
+list (`0,3,7`), and the default is `0-2`. `--max-steps` sets one step limit for all tasks (default:
+the step limit of each task, 30 or 50), and `--env-file` sets the path of the API settings.
 
 A model name is the name that the endpoint uses, for example `gpt-4o` or `team/gpt-6-sol`. The
 endpoint can also serve other model families. The part of the model name after the last `/` must be

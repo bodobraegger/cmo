@@ -10,3 +10,8 @@ runs/main/errors.jsonl
 runs/v2/errors.jsonl
 runs/v3/errors.jsonl
 runs/v4/errors.jsonl
+!runs/cal1/
+!runs/cal2/
+!runs/v4-records-pre-fix/
+runs/cal1/errors.jsonl
+runs/cal2/errors.jsonl

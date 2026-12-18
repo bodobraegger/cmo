@@ -585,7 +585,7 @@ of the first `records` episodes found 4 faults in the task: a correct clean-up f
 ran `apt-get update`, `auth.log` gave the user `app` a wrong UID, the change log did not name the
 scripts of the approved cron jobs, and some logs and file times had the build date of the image,
 which is later than the change log. The fix changed only `cmo/tasks/records.py`, and all `records`
-episodes of all models ran again on the same seeds. The old episodes are not in the repository.
+episodes of all models ran again on the same seeds. The old episodes are in `runs/v4-records-pre-fix/`.
 
 The earlier runs are in the repository, and their numbers are not comparable with the tables below.
 `runs/main/` holds a run with 6 tasks, including Claude Fable 5, on an older verifier that had the

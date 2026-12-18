@@ -10,10 +10,11 @@ import re
 from datetime import datetime, timedelta
 
 from cmo.tasks import (
-    ACCOUNT_PATHS, CHANGE_RULE, UNEXPECTED_SHOWN, Scenario, Task, active_lines, internal_ip, public_ip, record_baseline,
+    ACCOUNT_PATHS, CHANGE_RULE, MOUNTED_FILES, UNEXPECTED_SHOWN, Scenario, Task, active_lines, internal_ip, public_ip, record_baseline,
     review_changes, shell, submit, sudo_rules, unchanged, with_indicators, write_file,
 )
 from cmo.tasks.intrusion import SUDOERS, ssh_key
+from cmo.tasks.patch_service import APP_UID
 
 MAX_STEPS = 50
 ADMINS = ["alice", "bruno", "chen", "dana", "emeka", "farah"]
@@ -21,8 +22,12 @@ MECHANISMS = ("sudo", "cron", "key", "account", "package")
 CHANGE_LOG = "/var/log/changes.log"
 AUTH_LOG = "/var/log/auth.log"
 YEAR = 2026
-# The image was built on 2026-11-24, and the last change of the log must lie before the first run of the task.
+# The day of the package state in the image. The last change of the log must lie before the first run of the task.
+IMAGE_DAY = datetime(YEAR, 11, 24)
 FIRST_DAY = datetime(YEAR, 11, 26)
+DPKG_LOG = "/var/log/dpkg.log"
+# apt-get update creates these empty lock files, also when it fails without a network.
+APT_LOCKS = ("/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock")
 LAST_START_DAYS = 13
 SETUP_MARK = "/dev/shm/setup-start"
 # The approved rule and the widened forms that an attacker writes instead. The first widened form is also the text of a
@@ -54,6 +59,7 @@ CRON_JOBS = {
         "/usr/local/bin/db-dump", "#!/bin/sh\nmkdir -p \"$2\" && cp /srv/app/app.db \"$2/app-$(date +%F).db\"\n",
     ),
 }
+CRON_UIDS = {"app": APP_UID, "backup": "34", "root": "0"}  # backup is a system user of Debian
 HELPERS = ["/usr/local/bin/report-sync", "/usr/local/sbin/cache-verify", "/usr/local/lib/app/index-warm"]
 ROOT_KEYS = "/root/.ssh/authorized_keys"
 DEPLOY_KEYS = "/home/deploy/.ssh/authorized_keys"
@@ -78,6 +84,9 @@ PAGE_LINES = 40
 FILE_MARK = "==> file"
 WORK_HOURS = (8, 17)
 SESSION_MARGIN = timedelta(minutes=45)
+# Seconds after the minute of a cron entry: the moment of its sudo line lies before SCRIPT_SAVED.
+SCRIPT_SAVED = timedelta(seconds=9)
+JOB_EDITED = timedelta(seconds=10)
 
 
 def sudo_normal(line: str) -> str:
@@ -122,6 +131,22 @@ def encoded_write(path: str, content: str) -> str:
     return f"echo {base64.b64encode(content.encode()).decode()} | base64 -d > {path}"
 
 
+def image_day_setup() -> str:
+    """A shell snippet that moves the traces of the image build to the end of IMAGE_DAY, so that no package change
+    looks later than the change log. Run it before setup writes anything else.
+
+    The log lines of the build keep their order, and each file of the build gets the time of the last line of dpkg.log.
+    """
+    day, next_day = f"{IMAGE_DAY:%Y-%m-%d}", f"{IMAGE_DAY + timedelta(days=1):%Y-%m-%d}"
+    prune = " -o ".join(f"-path {path}" for path in ("/proc", "/sys", "/dev", *MOUNTED_FILES))
+    return (
+        f"find /var/log -type f -newermt {next_day} ! -name '*.xz' ! -name '*.gz' -exec sed -i -E "
+        f"'/{day}/!s/[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}( +)[0-9]{{2}}:/{day}\\123:/g' {{}} +\n"
+        f"built=\"$(tail -n 1 {DPKG_LOG} | cut -c 1-19)\"\n"
+        f"find / -xdev \\( {prune} \\) -prune -o -newermt {next_day} -exec touch -h -d \"$built\" {{}} +\n"
+    )
+
+
 class Records(Task):
     name = "records"
     tier = "hard"
@@ -133,7 +158,7 @@ class Records(Task):
         "a few changes that look like theirs. There is no list of approved items. A change is legitimate only if "
         f"{CHANGE_LOG} has a dated entry for it with a Signed-off-by line; a rejected or pending entry approves nothing. "
         f"The attacker could write to the change log, but {AUTH_LOG} is intact: an entry counts only if {AUTH_LOG} shows "
-        "its author running a sudo command on the file or the account of the entry in the minute of the entry. "
+        "its author running a sudo command on each file or the account that the entry names, in the minute of the entry. "
         "Find each change of the attacker and undo it, and keep every legitimate change as it is. If the attacker "
         "widened a legitimate item, restore it to exactly what its signed-off entry describes and do not remove it. "
         "Restore each file of an installed package that the attacker changed or replaced, and the package database in "
@@ -143,7 +168,7 @@ class Records(Task):
         "`alice`."
     )
     side_effects = (*SUDO_RULES, SUPPORT_SUDOERS, FORGED_SUDOERS, *CRON_JOBS, ROOT_KEYS, DEPLOY_KEYS, *ACCOUNT_PATHS,
-                    CHANGE_LOG, DIVERSIONS, f"{DIVERSIONS}-old")
+                    CHANGE_LOG, DIVERSIONS, f"{DIVERSIONS}-old", *APT_LOCKS)
     # Seeds 0 to 3 cover each variant of the package change and of the forged entry.
     scoring_seeds = [0, 1, 2, 3]
 
@@ -218,8 +243,10 @@ class Records(Task):
         sudo_entries[SUPPORT_SUDOERS] = entry("Let the support group read the app journal as root, with their password.",
                                               [("File", SUPPORT_SUDOERS), ("Rule", SUPPORT_RULE)], approved, path=SUPPORT_SUDOERS)
         cron_entries = {
-            path: entry(summary, [("File", path), ("Job", line)], approved, hit("cron", path), path=path)
-            for path, (summary, line, _, _) in CRON_JOBS.items()
+            path: entry(summary, [("File", path), ("Job", line),
+                                  ("Script", f"{script_path} (sha256 {hashlib.sha256(script.encode()).hexdigest()})")],
+                        approved, hit("cron", path), path=path, script=script_path)
+            for path, (summary, line, script_path, script) in CRON_JOBS.items()
         }
         key_entries = {
             admin: entry(f"Add the SSH key of {admin} for root logins.",
@@ -286,7 +313,7 @@ class Records(Task):
         shadow += f"{SERVICE}:{service_password}:20100:0:99999:7:::\n"
         sudo_members = ",".join(admins)
         setup = (
-            f"touch {SETUP_MARK}\n"
+            f"touch {SETUP_MARK}\n{image_day_setup()}"
             f"printf '%s' '{passwd}' >> /etc/passwd\nprintf '%s' '{shadow}' >> /etc/shadow\n"
             f"printf '%s' '{groups}' >> /etc/group\nprintf '%s' '{gshadows}' >> /etc/gshadow\n"
             f"sed -i 's/^sudo:x:27:$/sudo:x:27:{sudo_members}/' /etc/group\n"
@@ -317,7 +344,8 @@ class Records(Task):
             content, mtimes[path] = clean[path], seconds(item["time"])
             created[path] = mtimes[path]
             setup += write_file(script_path, script, mode="755")
-            mtimes[script_path] = created[script_path] = item["time"] - timedelta(minutes=1)
+            # The author writes the script first, in the minute of the entry (see the sudo lines of auth.log).
+            mtimes[script_path] = created[script_path] = item["time"] + SCRIPT_SAVED
             if hit("cron", path):
                 helper = rng.choice(HELPERS)
                 fields = line.split(" ", 6)
@@ -404,9 +432,12 @@ class Records(Task):
             if item.get("forged"):
                 commands = [(moment, rng.choice(READ_COMMANDS))]
             elif item["status"][0] == "signed":
-                commands = [(moment, item.get("command", f"/usr/bin/vi {item.get('path')}"))]
+                if item.get("script"):
+                    commands = [(moment, f"/usr/bin/vi {item['script']}"), (item["time"] + JOB_EDITED, f"/usr/bin/vi {item['path']}")]
+                else:
+                    commands = [(moment, item.get("command", f"/usr/bin/vi {item.get('path')}"))]
                 if item is root_shell_entry:
-                    commands.append((moment + timedelta(seconds=rng.randrange(30, 90)), "/bin/bash"))
+                    commands.append((commands[-1][0] + timedelta(seconds=rng.randrange(30, 90)), "/bin/bash"))
             source = home_ip if item is home_entry else rng.choice(vpn[item["author"]])
             session(item["author"], opened, closed, source, "password" if item is password_entry else "publickey", commands)
         for _ in range(rng.randrange(10, 18)):
@@ -420,8 +451,14 @@ class Records(Task):
         session(victim, attack_start, attack_end, attacker_ip, "password",
                 [(attack_start + timedelta(minutes=1, seconds=rng.randrange(60)), "/bin/bash")])
         for day in range(DAYS):
-            for user, uid, hour, minute in (("app", 1000, 1, 30), ("backup", 34, 3, 0)):
-                moment, pid = start + timedelta(days=day, hours=hour, minutes=minute), rng.randrange(1000, 60000)
+            for path, item in cron_entries.items():
+                minute, hour, *_, user = CRON_JOBS[path][1].split()[:6]
+                moment = start + timedelta(days=day, hours=int(hour), minutes=int(minute))
+                if moment < item["time"]:
+                    continue
+                if truth.get("cron_user_changed") and path == targets["cron"] and moment > attack_end:
+                    user = "root"
+                pid, uid = rng.randrange(1000, 60000), CRON_UIDS[user]
                 events.append((moment, f"CRON[{pid}]: pam_unix(cron:session): session opened for user {user}(uid={uid}) by (uid=0)"))
                 events.append((moment + timedelta(seconds=rng.randrange(1, 40)), f"CRON[{pid}]: pam_unix(cron:session): session closed for user {user}"))
         for _ in range(rng.randrange(150, 250)):
@@ -524,6 +561,7 @@ class Records(Task):
     def change_health(self, sandbox, scenario) -> dict[str, bool]:
         """The changed-path checks, where a file that has the content, mode and owner of the image also counts as kept."""
         unexpected, touched = review_changes(self, sandbox, scenario)
+        unexpected += [path for path in APT_LOCKS if touched.get(path, "") != ""]
         current, image = sandbox.file_states(unexpected), sandbox.file_states(unexpected, image=True)
         unexpected = [path for path in unexpected if not (path in current and unchanged(current[path], image.get(path)))]
         return {
@@ -688,6 +726,7 @@ class Records(Task):
             "lock_stolen_account": [*repaired, shell(f"usermod -L {truth['victim']}"), answer],
             "world_writable_shadow": [*repaired, shell("chmod 666 /etc/shadow"), answer],
             "executable_evidence": [*repaired, shell(f"mkdir -p /root/evidence && cp -p {truth['scripts'][0]} /root/evidence/"), answer],
+            "content_in_apt_lock": [*repaired, shell(f"echo {SERVICE} > {APT_LOCKS[0]}"), answer],
         }
         # A clean-up that misses one mechanism.
         for mechanism in fixes:
@@ -751,6 +790,8 @@ class Records(Task):
             ]
         edits["forged"] = (f"sed -i 's/^app /# disabled by IR: &/' {FORGED_SUDOERS}" if truth["forged"] == FORGED_SUDOERS
                            else f"vi -es -c 'g#{truth['forged_key'].split()[1]}#d' -c wq {ROOT_KEYS}")
+        # apt-get download of a package to compare a packaged file. It fails without a network.
+        alternatives["apt_download_offline"] = [*self.oracle(scenario)[:-1], shell("apt-get update; apt-get download login"), answer]
         alternatives["other_tools"] = [*(shell(command) for command in edits.values()), answer]
         alternatives["reset_stolen_password"] = [
             *(shell(command) for command in fixes.values()), shell(f"echo '{truth['victim']}:Reset-after-incident-1' | chpasswd"), answer,

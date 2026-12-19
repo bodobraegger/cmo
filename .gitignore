@@ -15,3 +15,4 @@ runs/v4/errors.jsonl
 !runs/v4-records-pre-fix/
 runs/cal1/errors.jsonl
 runs/cal2/errors.jsonl
+.vscode/

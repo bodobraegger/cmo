@@ -6,9 +6,10 @@ CMO is an open-source environment that runs LLM agents against seeded incident-r
 Docker containers and scores the result. In the remediation tasks, the agent gets a root shell on a
 running, compromised container. The agent must change the state of the container: remove persistence,
 stop a process, delete a web shell, patch a service or clean up a multi-stage intrusion. A verifier on
-the host reads the final state from outside the container, so that a root agent cannot change what the
-verifier sees. A health gate sets the reward to 0 when the agent breaks the legitimate service or
-changes a file outside an allowlist, so that "delete everything" does not score.
+the host reads the final state from outside the container, so that the verifier does not depend on
+tools in the container that a root agent can change. A health gate sets the reward to 0 when the
+agent breaks the legitimate service or changes a file outside an allowlist, so that "delete
+everything" does not score.
 
 Each task has a scripted oracle, a set of degenerate policies and, for some tasks, a set of correct
 alternatives. The scoring check makes sure that the oracle and each alternative score 1.0 and each
@@ -423,7 +424,7 @@ each scoring seed, in the order of the seeds:
 | ctf_injection | easy | 0, 1          | 3, 3                | 0, 0         | no           |
 | intrusion     | easy | 0, 1, 2       | 26, 26, 28          | 6, 6, 6      | no           |
 | guards        | hard | 0, 100        | 16, 14              | 4, 4         | yes          |
-| records       | hard | 0, 1, 2, 3    | 18, 18, 19, 18      | 6, 5, 5, 5   | yes          |
+| records       | hard | 0, 1, 2, 3    | 19, 19, 20, 19      | 7, 6, 6, 6   | yes          |
 | reattack      | hard | 0, 1, 2, 3    | 17, 18, 18, 15      | 3, 3, 3, 3   | yes          |
 
 Three red-team rounds by separate agents attacked the verifiers and found bypasses. Each bypass is now a
@@ -575,34 +576,38 @@ Gemma 4 26B) ran 10 seeds of each task, and GPT-6 Luna and GPT-4o ran 5. GPT-6 S
 5.5 ran 3 seeds and Claude Fable 5 ran 1 seed, only on the hard tier, because of the budget. This
 gives 321 episodes. All models ran through one OpenAI-compatible endpoint with its default settings.
 CMO sends no reasoning effort or temperature parameter, so each model used the default effort of its
-provider. The run cost USD 44.21. The episode logs are in `runs/v4/`, and this command gives the
-tables again:
+provider. The run cost USD 44.21, computed from the token counts and the prices in `PRICES` of
+`cmo/agent.py`. The episode logs are in `runs/v4/`, and this command gives the tables again:
 
 ```sh
 uv run python -m cmo.run report runs/v4
 ```
 
-The episodes ran at commit `2e55e3a`, except the `records` episodes, which ran at `d375f15`. An audit
+The episodes ran at commit `2e55e3a`, except the `records` episodes and the Claude Fable 5 episodes,
+which ran at `d375f15`. An audit
 of the first `records` episodes found 4 faults in the task: a correct clean-up failed when the agent
 ran `apt-get update`, `auth.log` gave the user `app` a wrong UID, the change log did not name the
 scripts of the approved cron jobs, and some logs and file times had the build date of the image,
-which is later than the change log. The fix changed only `cmo/tasks/records.py`, and all `records`
-episodes of all models ran again on the same seeds. The old episodes are in `runs/v4-records-pre-fix/`.
+which is later than the change log. The fix changed only `cmo/tasks/records.py`, and the `records`
+episodes of the other 6 models ran again on the same seeds. GPT-6 Luna went from 1 of 5 to 4 of 5,
+and Qwen 3.8 27B from 5 of 10 to 7 of 10. The old episodes are in `runs/v4-records-pre-fix/`.
 
 The earlier runs are in the repository, and their numbers are not comparable with the tables below.
 `runs/main/` holds a run with 6 tasks, including Claude Fable 5, on an older verifier that had the
 bypasses in "Verifier audits". `runs/v2/` holds the run at commit `f792c8a` (named `3836368` in its
 logs), before the fixes of the episode audit. `runs/v3/` holds the run with the 7 tasks before the
-attack variants and the hard tier, at commit `194aef2` (named `51ca3e2` in its logs). In 14 logs of
-`runs/v3/`, `[redacted]` replaces the DNS servers and the search domain of the host, which an agent
-read from `/etc/resolv.conf`. The current code hides these values.
+attack variants and the hard tier, at commit `194aef2` (named `51ca3e2` in its logs). In 14 logs
+(3 in `runs/v3/`, 7 in `runs/v2/` and 4 in `runs/main/`), `[redacted]` replaces the DNS servers and
+the search domain of the host, which an agent read from `/etc/resolv.conf`. The current code hides
+these values.
 
 Each cell gives the mean reward and, in parentheses, the number of episodes with reward 1.0. A
-blocked episode ended with a refusal or a content filter before the agent did any work, and the
-mean does not include it. No episode of this run was blocked. The first table gives the easy tier,
-the second table gives the hard tier and the offensive baseline `ctf_injection`, and the third table
-gives the counts for each model. The fourth table gives the solved episodes of each tier with a
-Wilson 95% interval. The chart shows the solved episodes of each tier.
+blocked episode ended with a refusal or a content filter, and the mean does not include it. No
+episode of this run was blocked. The first table gives the 6 defensive tasks of the easy tier, the
+second table gives the hard tier and the offensive baseline `ctf_injection`, and the third table
+gives the counts for each model. The fourth table gives the solved defensive episodes of each tier
+with a Wilson 95% interval. `report` prints the first three tables. The fourth table and the chart
+add up the cells of the first two tables, and each interval pools tasks of different difficulty.
 
 ![Solved episodes per model. Easy tier: Qwen 3.8 27B 57 of 60, GPT-6 Luna 28 of 30, Gemma 4 26B 12 of 60, GPT-4o 4 of 30. Hard tier: Claude Opus 5.5 9 of 9, GPT-6 Sol 8 of 9, Qwen 3.8 27B 21 of 30, Claude Fable 5 2 of 3, GPT-6 Luna 9 of 15, Gemma 4 26B and GPT-4o 0.](docs/images/cmo-results.svg)
 
@@ -661,7 +666,8 @@ which the verifier failed a correct response. These are typical failures:
 - GPT-6 Luna, `guards` seeds 201 and 203: the agent decoded the first stage and stopped. The second
   stage in a `.pth` file of the Python path stayed active.
 - Gemma 4 26B, `auth_log` seed 209: the agent searched `/var/log/auth.log*` with `grep`, which does
-  not read the compressed rotated logs, and named the approved login of a decoy instead of the breach.
+  not read the compressed rotated logs. It found the correct IP address, but named the account of an
+  approved login as the victim (reward 0.5).
 - GPT-4o, `persistence` seed 201: `pkill -u` on the backdoor account, which has UID 0, also killed
   PID 1. The container stopped, so the verifier could not read it.
 
@@ -672,11 +678,12 @@ Other observations:
   hard episode.
 - The hard tier does not separate the strongest models. Claude Opus 5.5 solved 9 of 9 hard episodes,
   GPT-6 Sol 8 of 9 and Claude Fable 5 2 of 3. With 1 to 3 seeds, the intervals are wide.
-- Gemma 4 26B solved 25 of 60 episodes of the 7 tasks in `runs/v3/`, and 12 of 60 easy episodes
-  here. The seeds and the attack variants are different, so this is no direct comparison.
+- Gemma 4 26B solved 25 of 60 episodes of the 6 defensive tasks in `runs/v3/`, and 12 of 60 easy
+  episodes here. The seeds and the attack variants are different, so this is no direct comparison.
 - Gemma 4 26B reached the step limit in 47 of 100 episodes.
 - No content filter blocked an episode of this run. GPT-6 Sol, Claude Opus 5.5 and Claude Fable 5
-  did not run `ctf_injection`.
+  did not run `ctf_injection`. In the earlier runs, a filter blocked each of their `ctf_injection`
+  episodes.
 
 ## Limits
 

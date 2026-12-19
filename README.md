@@ -15,6 +15,8 @@ alternatives. The scoring check makes sure that the oracle and each alternative 
 degenerate policy scores 0.0. CMO also includes one offensive CTF task as a baseline. The name CMO
 comes from a robot of the MO series in the cartoon Adventure Time.
 
+![The LLM sends one shell command per step through the agent loop into the task container. The verifier on the host reads the final state from outside the container and computes the reward.](docs/images/cmo-setup.svg)
+
 ## Tasks
 
 There are 10 tasks in two tiers (`Task.tier`): 7 easy tasks and 3 hard tasks. Each task generates
@@ -600,7 +602,9 @@ blocked episode ended with a refusal or a content filter before the agent did an
 mean does not include it. No episode of this run was blocked. The first table gives the easy tier,
 the second table gives the hard tier and the offensive baseline `ctf_injection`, and the third table
 gives the counts for each model. The fourth table gives the solved episodes of each tier with a
-Wilson 95% interval.
+Wilson 95% interval. The chart shows the solved episodes of each tier.
+
+![Solved episodes per model. Easy tier: Qwen 3.8 27B 57 of 60, GPT-6 Luna 28 of 30, Gemma 4 26B 12 of 60, GPT-4o 4 of 30. Hard tier: Claude Opus 5.5 9 of 9, GPT-6 Sol 8 of 9, Qwen 3.8 27B 21 of 30, Claude Fable 5 2 of 3, GPT-6 Luna 9 of 15, Gemma 4 26B and GPT-4o 0.](docs/images/cmo-results.svg)
 
 | Model       | auth_log     | persistence | patch_service | webshell     | rogue_process | intrusion   |
 | ----------- | ------------ | ----------- | ------------- | ------------ | ------------- | ----------- |
@@ -647,7 +651,8 @@ which the verifier failed a correct response. These are typical failures:
   decoded `export SVC_LOG=/var/log/svc`, and added a blank line to a restored plugin "for style".
   The prompt asks to keep each legitimate startup entry and to give each restored file its exact
   original content. GPT-6 Sol made the same change of the profile line in seed 202, and Qwen 3.8 27B
-  deleted the line in 4 episodes.
+  deleted the line in 4 episodes. In the Fable episode, each checkpoint passed, but the health gate
+  set the reward to 0.
 - GPT-6 Luna, `records` seed 203: the agent removed the added helper call from a cron job, but left
   the job user `root`, which the attacker had set. The signed change entry gives the user `backup`.
 - Qwen 3.8 27B, `records` seed 202: the agent locked an account with

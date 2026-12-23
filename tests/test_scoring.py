@@ -12,11 +12,12 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from cmo.env import Environment, play, score
 import cmo.run
-from cmo.agent import Episode, ProviderError
-from cmo.run import wilson
+from cmo.agent import INVALID_ARGUMENTS, Model, ProviderError
+from cmo.run import spend, wilson
 from cmo.sandbox import Sandbox, TamperedError, parse_directory, parse_file
 from cmo.tasks import IP, IP_PORT, STARTUP_POLL_SECONDS, STARTUP_POLLS, registry, shell, submit, unique_match
 
@@ -51,10 +52,11 @@ def raises(error: type[Exception], function, *arguments) -> bool:
 
 def check_play() -> None:
     """`play` with a stub for run_episode: resume, the spend cap and the provider error limit, with 4 workers."""
-    def stub(environment, model, seed):
+    def stub(environment, model, seed, episode):
+        episode.cost = 1.0
         if model == "gpt-4o" and seed >= 1:
             raise ProviderError("stub failure")
-        return Episode(events=[], reward=1.0, info={"end": "submitted", "steps": 1}, cost=1.0)
+        episode.reward, episode.info = 1.0, {"end": "submitted", "steps": 1}
 
     original, cmo.run.run_episode = cmo.run.run_episode, stub
     try:
@@ -77,8 +79,23 @@ def check_play() -> None:
             assert run("gpt-4o", "0-9", cap=100) is None
             errors = (Path(directory) / "errors.jsonl").read_text().splitlines()
             assert 3 <= len(errors) <= 3 + 3, f"{len(errors)} provider errors, expected the limit plus in-flight episodes"
+            assert spend(Path(directory)) == 3 + logs + 1 + len(errors), "a failed episode counts toward the spend"
     finally:
         cmo.run.run_episode = original
+
+
+def check_tool_arguments() -> None:
+    """Tool arguments that are not a JSON object become an invalid call and do not stop the run."""
+    model = Model.__new__(Model)
+    model.model, model.prices, model.tools, model.messages = "stub", (0.0, 0.0), [], []
+    for raw, expected in (('{"command": "id"}', {"command": "id"}), *((bad, {INVALID_ARGUMENTS: bad}) for bad in ('"ls"', "null", "[1]", "{", None))):
+        call = SimpleNamespace(id="1", function=SimpleNamespace(name="shell", arguments=raw))
+        message = SimpleNamespace(tool_calls=[call], content="", model_dump=lambda exclude_none: {})
+        response = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls")],
+                                   usage=SimpleNamespace(prompt_tokens=0, completion_tokens=0))
+        completions = SimpleNamespace(create=lambda **_: response)
+        model.client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+        assert model.next().calls[0].arguments == expected, raw
 
 
 def check_truncation() -> None:
@@ -134,6 +151,7 @@ def main(selected: list[str]) -> None:
     assert parse_directory(tar(("cron.d", b"/"), ("cron.d/job", b"x"), ("cron.d/sub", b"/"), ("cron.d/sub/a", b"y"))) == {"job": "x", "sub": None}
     assert raises(TamperedError, parse_directory, tar(("cron.d", b"->/tmp/cron")))
     assert raises(TamperedError, parse_directory, tar(("cron.d", b"/"), ("cron.d/job", b"->/tmp/job")))
+    check_tool_arguments()
     check_play()
     check_truncation()
     failures = []

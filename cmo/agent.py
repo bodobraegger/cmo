@@ -20,6 +20,8 @@ SYSTEM = (
     "Each tool call counts as one step. The episode ends without an answer after {max_steps} steps, "
     "so call submit before that limit."
 )
+# The key that holds the raw text of tool arguments that are not a JSON object.
+INVALID_ARGUMENTS = "_invalid_json"
 TOOLS = [
     {
         "name": "shell",
@@ -115,8 +117,10 @@ class Model:
         for call in message.tool_calls or []:
             try:
                 arguments = json.loads(call.function.arguments)
-            except json.JSONDecodeError:
-                arguments = {"_invalid_json": call.function.arguments}
+            except (json.JSONDecodeError, TypeError):
+                arguments = None
+            if not isinstance(arguments, dict):
+                arguments = {INVALID_ARGUMENTS: call.function.arguments}
             calls.append(ToolCall(call.id, call.function.name, arguments))
         usage = response.usage
         return Turn(calls, message.content or "", choice.finish_reason, usage.prompt_tokens,
@@ -172,12 +176,16 @@ class Episode:
     cost: float = 0.0
 
 
-def run_episode(environment: Environment, model_name: str, seed: int) -> Episode:
-    """Plays one episode. Each model turn and each tool result goes into `events`, for later use as training data."""
+def run_episode(environment: Environment, model_name: str, seed: int, episode: Episode | None = None) -> Episode:
+    """Plays one episode. Each model turn and each tool result goes into `events`, for later use as training data.
+
+    If the episode fails with an exception, the `episode` that the caller gave holds the events and the cost so far.
+    """
     model = Model(model_name)
     prompt = environment.reset(seed)
     model.start(prompt, environment.max_steps)
-    episode = Episode(events=[{"type": "reset", "task": environment.task.name, "seed": seed, "prompt": prompt}])
+    episode = episode or Episode()
+    episode.events.append({"type": "reset", "task": environment.task.name, "seed": seed, "prompt": prompt})
     while True:
         try:
             turn = model.next()
@@ -201,7 +209,7 @@ def run_episode(environment: Environment, model_name: str, seed: int) -> Episode
         results = []
         step = None
         for call in turn.calls:
-            if call.name == "submit":
+            if call.name == "submit" and INVALID_ARGUMENTS not in call.arguments:
                 action = submit(str(call.arguments.get("answer", "")))
             elif call.name == "shell" and isinstance(call.arguments.get("command"), str):
                 action = shell(call.arguments["command"])

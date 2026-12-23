@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cmo.agent import BLOCKED_ENDS, ProviderError, describe, label, price, run_episode
+from cmo.agent import BLOCKED_ENDS, Episode, ProviderError, describe, label, price, run_episode
 from cmo.env import MAX_STEPS, STEP_LIMIT, Environment
 from cmo.sandbox import SandboxError
 from cmo.tasks import Task, registry
@@ -44,6 +44,7 @@ def parse_seeds(text: str) -> list[int]:
 
 
 MAX_CONSECUTIVE_ERRORS = 3
+ERROR_LOG = "errors.jsonl"
 
 
 def code_version() -> str:
@@ -65,9 +66,16 @@ def load_episodes(out: Path) -> list[dict]:
     return [json.loads(path.read_text().splitlines()[-1]) for path in sorted(out.glob("*/*.jsonl"))]
 
 
+def spend(out: Path) -> float:
+    """The cost of all episodes in the run directory, also of those that failed. Old error records have no cost."""
+    errors = out / ERROR_LOG
+    failed = [json.loads(line) for line in errors.read_text().splitlines()] if errors.exists() else []
+    return sum(record.get("cost", 0.0) for record in [*load_episodes(out), *failed])
+
+
 def log_error(out: Path, record: dict) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    with open(out / "errors.jsonl", "a") as log:
+    with open(out / ERROR_LOG, "a") as log:
         log.write(json.dumps(record) + "\n")
 
 
@@ -96,7 +104,7 @@ def play(arguments) -> None:
     names = list(tasks) if arguments.tasks == "all" else arguments.tasks.split(",")
     runs = [(tasks[name], seed) for name in names for seed in parse_seeds(arguments.seeds)]
     out = Path(arguments.out)
-    budget = Budget(arguments.cap, sum(episode["cost"] for episode in load_episodes(out)) if out.exists() else 0.0)
+    budget = Budget(arguments.cap, spend(out))
     version = code_version()
     for model, model_label in zip(models, labels):
         play_model(arguments, model, model_label, runs, out, version, budget)
@@ -124,12 +132,14 @@ def play_model(arguments, model: str, model_label: str, runs: list[tuple[Task, i
         context = {"model": model_label, "task": task.name, "seed": seed}
         with Environment(task, max_steps=arguments.max_steps) as environment:
             started = time.time()
+            episode = Episode()
             try:
-                episode = run_episode(environment, model, seed)
+                run_episode(environment, model, seed, episode)
             except ProviderError as error:
                 with budget.lock:
                     errors_in_a_row += 1
-                    log_error(out, {**context, "kind": "provider", "error": str(error)})
+                    budget.spent += episode.cost
+                    log_error(out, {**context, "kind": "provider", "error": str(error), "cost": episode.cost})
                     print(f"{model_label} {task.name} seed={seed} provider error: {error}", flush=True)
                     if errors_in_a_row == MAX_CONSECUTIVE_ERRORS:
                         print(f"{model_label}: {MAX_CONSECUTIVE_ERRORS} errors in a row, model skipped", flush=True)
@@ -139,7 +149,8 @@ def play_model(arguments, model: str, model_label: str, runs: list[tuple[Task, i
                 # This does not count toward the provider error limit.
                 message = describe(error)
                 with budget.lock:
-                    log_error(out, {**context, "kind": "infrastructure", "error": message})
+                    budget.spent += episode.cost
+                    log_error(out, {**context, "kind": "infrastructure", "error": message, "cost": episode.cost})
                 print(f"{model_label} {task.name} seed={seed} infrastructure error: {message}", flush=True)
                 return
         with budget.lock:

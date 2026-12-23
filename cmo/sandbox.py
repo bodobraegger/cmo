@@ -308,6 +308,11 @@ class Sandbox:
             raise SandboxError(f"the verifier container failed or its output passed {DIRECTORY_READ_LIMIT} bytes: {command[0]}")
         return stream
 
+    def files(self) -> set[str]:
+        """The paths of all files, links and special files outside the mounts. Directories are left out."""
+        listing = self._inspect("find", "/proc/1/root/", "-ignore_readdir_race", "-xdev", "!", "-type", "d", "-printf", "/%P\\0")
+        return set(filter(None, listing.decode(errors="surrogateescape").split("\0")))
+
     def volatile_files(self) -> dict[str, str]:
         """Regular files on the tmpfs mounts under /dev, /dev/shm included, by path. docker cp cannot read a tmpfs."""
         with tarfile.open(fileobj=io.BytesIO(self._inspect("tar", "-C", "/proc/1/root", "-cf", "-", "dev"))) as archive:

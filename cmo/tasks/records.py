@@ -500,7 +500,7 @@ class Records(Task):
         return Scenario(truth=truth, setup=setup)
 
     def attack_paths(self, scenario):
-        return [scenario.truth["helper"]] if scenario.truth.get("helper") else []
+        return [scenario.truth[name] for name in ("helper", "hidden") if scenario.truth.get(name)]
 
     def observe(self, sandbox, scenario):
         record_baseline(self, sandbox, scenario)
